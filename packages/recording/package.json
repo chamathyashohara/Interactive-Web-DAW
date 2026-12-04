@@ -12,7 +12,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "relay": "esbuild src/node/relayMain.ts --bundle --platform=node --format=esm --outfile=dist/relay.mjs --external:ws --log-level=error && node dist/relay.mjs"
+    "relay": "esbuild src/node/relayMain.ts --bundle --platform=node --format=esm --outfile=dist/relay.mjs --external:ws --log-level=error && node dist/relay.mjs",
+    "relay:check": "esbuild src/node/relayCheck.ts --bundle --platform=node --format=esm --outfile=dist/relay-check.mjs --external:ws --log-level=error && node dist/relay-check.mjs"
   },
   "dependencies": {
     "ws": "^8.22.0"

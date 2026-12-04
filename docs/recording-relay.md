@@ -1,45 +1,112 @@
 # Remote recording over the internet: the relay server
 
 Design and reasons: `docs/adr/ADR-006-remote-recording-internet-relay.md`. Code: `packages/recording/src/node/relayServer.ts`,
-`relayUdp.ts`, `relayMain.ts`; frame format `packages/recording/src/tunnelFrame.ts`.
+`relayUdp.ts`, `relayTunnel.ts`, `relayMain.ts`, `relayCheck.ts`; frame format `packages/recording/src/tunnelFrame.ts`; DAW side
+`apps/desktop/src/main/recording/liveRecording.ts` and the panel `RecordingPanel.tsx`.
 
-**Status (4 Dec 2026):** the relay server is complete and tested on one PC (rooms, tunnel frames, UDP tickets, talkback forwarding).
-The DAW does not use it yet: the tunnels on each PC and the "Connect through a server" option come next. Not yet tested across two
-real networks.
+**Status (4 Dec 2026):** complete on one PC. In the DAW: Remote recording → *Where is the other person?* → **Somewhere else (through a
+server)**. Tested: `apps/desktop/e2e/recording-relay.mjs` (relay program + two real DAW windows, 25/25), service and unit tests.
+**Not yet tested across two real networks** (step 6, below).
 
-## Run it on your own PC (to try it)
+## 1. Try it on one PC
 
 ```bash
-npm run relay -w @daw/recording            # TCP and UDP 52100
-PORT=52190 npm run relay -w @daw/recording  # another port (PowerShell: $env:PORT=52190; npm run relay -w @daw/recording)
+npm run relay -w @daw/recording                         # TCP and UDP 52100 (PowerShell: $env:PORT=52190 before it for another port)
+npm run relay:check -w @daw/recording -- 127.0.0.1:52100 # checks TCP and UDP through it
 ```
 
-It prints the two ports, then one line a minute when something changes (rooms, tickets, frames and talkback forwarded or dropped).
-It never logs audio, pairing codes or tickets. Ctrl+C stops it.
+## 2. Put it on a server (needed for two different networks)
 
-## Put it on a server (for two different networks)
+The relay must run on a machine with a **public address** both PCs can reach. A home PC only works if the provider gives it a real public
+IP and the router forwards both ports; many home and mobile connections share addresses (CGNAT), so use a small VPS.
 
-The relay must run on a machine with a **public address** that both PCs can reach: a small VPS (for example Oracle Cloud Always Free,
-Azure for Students, AWS free tier, or a few dollars a month at DigitalOcean/Vultr). A home PC only works if the internet provider gives
-it a real public IP and the router forwards both ports; many home and mobile connections share addresses (CGNAT), so a VPS is safer.
+### 2.1 Create the virtual machine
 
-1. Install Node.js 22 or newer and git on the server.
-2. `git clone https://github.com/chamathyashohara/Interactive-Web-DAW.git`, `cd Interactive-Web-DAW`,
-   `git checkout feature/recording-relay`, `npm install`.
-3. Open **both** ports in the server's firewall **and** in the cloud provider's network rules (security group / security list):
-   TCP 52100 and **UDP** 52100. On Ubuntu: `sudo ufw allow 52100/tcp` and `sudo ufw allow 52100/udp`.
-4. `npm run relay -w @daw/recording`. To keep it running after you log out: `nohup npm run relay -w @daw/recording > relay.log 2>&1 &`
-   (or a systemd service / pm2).
-5. Check from your own PC: `Test-NetConnection <server-ip> -Port 52100` (TCP). UDP cannot be checked this way; the DAW's talkback
-   counters will show it.
+**Azure for Students** (sign in with the university e-mail; no credit card for the student offer) or **Oracle Cloud Always Free** both work.
 
-If talkback does not arrive but recording, the take copy and the backing track work, the **UDP** port is the usual cause (not opened
-in the cloud rules, or a network that blocks UDP).
+| Setting | Value |
+|---|---|
+| Image | Ubuntu Server 24.04 LTS |
+| Size | the smallest (Azure B1s / Oracle VM.Standard.E2.1.Micro): the relay uses little CPU |
+| Region | close to both PCs, for example Central India, South India or Southeast Asia (Singapore) |
+| Login | SSH public key: paste the contents of `%USERPROFILE%\.ssh\rr_relay_ed25519.pub` |
+| Public IP | yes; on Azure set it to **Static** so it does not change after a stop |
 
-## Security (honest limits, ADR-006)
+### 2.2 Open the ports in the cloud's network rules (the step most often missed)
 
-- `ws://` is **not encrypted**. For TLS put the relay's TCP port behind a reverse proxy that serves `wss://` (for example Caddy);
-  even then the relay itself can read the traffic, so it is not end-to-end encryption. Talkback UDP is not encrypted (as on the LAN).
-- The relay never learns the pairing code (rooms are named by its SHA-256), and the code is still checked end to end by the DAW.
-  Wrong codes are limited per IP address; rooms nobody joins expire after 10 minutes; talkback needs a valid, current ticket.
-- Use your own relay for testing and the research runs; do not leave it running unattended on the public internet longer than needed.
+Add **two** inbound rules, from any source:
+
+| Rule | Port | Protocol | Carries |
+|---|---|---|---|
+| rr-relay-tcp | 52100 | **TCP** | rooms, control, take copy, backing track |
+| rr-relay-udp | 52100 | **UDP** | talkback |
+
+- **Azure:** VM → Networking → *Add inbound port rule* (twice: protocol TCP, then UDP).
+- **Oracle:** VCN → Security List → *Add Ingress Rules* (TCP and UDP). Oracle's Ubuntu image also blocks ports inside the VM, see 2.3.
+
+### 2.3 Install and start the relay (on the server, over SSH)
+
+```bash
+ssh -i ~/.ssh/rr_relay_ed25519 <user>@<server-ip>      # Azure user: azureuser; Oracle user: ubuntu
+
+sudo apt-get update && sudo apt-get install -y git curl
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs
+git clone --branch feature/recording-relay https://github.com/chamathyashohara/Interactive-Web-DAW.git
+cd Interactive-Web-DAW && npm install
+cd packages/recording && npx esbuild src/node/relayMain.ts --bundle --platform=node --format=esm --outfile=dist/relay.mjs --external:ws
+
+# Oracle only (its image has its own iptables rules):
+sudo iptables -I INPUT 6 -p tcp --dport 52100 -j ACCEPT && sudo iptables -I INPUT 6 -p udp --dport 52100 -j ACCEPT && sudo netfilter-persistent save
+
+# run it as a service: starts at boot, restarts if it stops
+sudo tee /etc/systemd/system/rr-relay.service > /dev/null <<EOF
+[Unit]
+Description=Remote recording relay (Component 4, ADR-006)
+After=network-online.target
+[Service]
+User=$USER
+WorkingDirectory=$HOME/Interactive-Web-DAW/packages/recording
+Environment=PORT=52100
+ExecStart=/usr/bin/node dist/relay.mjs
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now rr-relay
+systemctl status rr-relay --no-pager        # should say: active (running), and print the TCP and UDP ports
+journalctl -u rr-relay -f                   # its log: one line a minute when something changes (never audio, codes or tickets)
+```
+
+To update it later: `cd ~/Interactive-Web-DAW && git pull`, rebuild `dist/relay.mjs` as above, `sudo systemctl restart rr-relay`.
+
+### 2.4 Check it from each PC (before any session)
+
+```bash
+npm run relay:check -w @daw/recording -- <server-ip>:52100
+```
+
+It opens a test room, sends 10 frames over TCP and 100 talkback-sized packets over UDP through the relay and back, and prints PASS/FAIL,
+the round-trip times, jitter and loss. **TCP PASS but UDP FAIL** = the UDP rule is missing (cloud rules or, on Oracle, iptables) or that
+network blocks UDP: recording and the take copy would still work, talkback would not. Save the output: it is evidence for the test log.
+
+## 3. Step 6: the two-network test (test T-22)
+
+1. **PC-P (Producer)** on one network (for example home broadband), **PC-R (Singer)** on another (for example a phone hotspot). Both run the
+   DAW built from `feature/recording-relay` (`npm install`, `npm run build -w apps/desktop`, then `node_modules/electron/dist/electron.exe apps/desktop`).
+2. On **both** PCs: `npm run relay:check -w @daw/recording -- <server-ip>:52100`, save the output.
+3. PC-P: Remote recording → microphone on → *I'm the Producer* → *Somewhere else (through a server)* → server `<server-ip>:52100` →
+   Create session. Tell the Singer the server, the port and the pairing code.
+4. PC-R: microphone on → *I'm the Singer* → *Somewhere else (through a server)* → server, port, code → Join.
+5. Consent on both, talkback on both (headphones), **3 takes of 60 s** counting 1–20 in turn, verified copy each time; then one take with
+   *The singer sings over my song* (backing track through the relay).
+6. Evidence (into `components/remote-recording/docs/testing/evidence/<date>/T-22/`): screenshots of both panels, the check outputs,
+   `journalctl -u rr-relay --since today` from the server, the WAVs and the session logs, the build commit, both networks' types, and the
+   test log sheet signed by both people.
+
+## 4. Security (honest limits, ADR-006)
+
+- `ws://` is **not encrypted**. For TLS put the relay's TCP port behind a reverse proxy that serves `wss://` (for example Caddy); even then
+  the relay itself can read the traffic, so it is not end-to-end encryption. Talkback UDP is not encrypted (as on the LAN).
+- The relay never learns the pairing code (rooms are named by its SHA-256), and the code is still checked end to end by the DAW. Wrong codes
+  are limited per IP address; rooms nobody joins expire after 10 minutes; talkback needs a valid, current ticket.
+- Run your own relay only for tests and the research runs; stop the VM (`sudo systemctl stop rr-relay`, or stop it in the portal) when not needed.
