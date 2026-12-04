@@ -1,7 +1,9 @@
+import dgram from "node:dgram";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { tunnel } from "../src";
 import { RelayServer, relayRoomKey, startRelayServer } from "../src/node/relayServer";
+import { addTicket, makeUdpTicket } from "../src/node/relayUdp";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const servers: RelayServer[] = [];
@@ -12,7 +14,7 @@ afterEach(async () => {
 });
 
 async function relay(opts: Partial<Parameters<typeof startRelayServer>[0]> = {}) {
-  const s = await startRelayServer({ port: 0, host: "127.0.0.1", ...opts });
+  const s = await startRelayServer({ port: 0, udpPort: 0, host: "127.0.0.1", ...opts });
   servers.push(s);
   return s;
 }
@@ -223,5 +225,114 @@ describe("relay server: UDP tickets (step 2b-2)", () => {
     await until(() => wrong.closed, "refused");
     expect(wrong.last()).not.toHaveProperty("udpTicket");
     expect(s.stats().tickets).toBe(0);
+  });
+});
+
+describe("relay server: talkback over UDP (step 2b-3)", () => {
+  const udpSockets: dgram.Socket[] = [];
+  afterEach(() => udpSockets.splice(0).forEach((u) => u.close()));
+
+  /** A PC's UDP socket: records what it receives (payload + where from). */
+  async function udpPc() {
+    const u = dgram.createSocket("udp4");
+    udpSockets.push(u);
+    const got: Array<{ data: Buffer; port: number }> = [];
+    u.on("message", (data, r) => got.push({ data, port: r.port }));
+    await new Promise<void>((r) => u.bind(0, "127.0.0.1", () => r()));
+    return { u, got, send: (s: RelayServer, b: Uint8Array) => u.send(b, s.udpPort, "127.0.0.1") };
+  }
+
+  /** A room with both PCs joined; returns their tickets as bytes. */
+  async function room(s: RelayServer) {
+    const producer = await pc(s);
+    producer.say({ t: "create", room: ROOM });
+    await until(() => producer.texts.length === 1, "producer ready");
+    const singer = await pc(s);
+    singer.say({ t: "join", room: ROOM });
+    await until(() => singer.texts.length === 1, "singer ready");
+    const tP = Buffer.from(producer.texts[0]!.udpTicket as string, "hex");
+    const tS = Buffer.from(singer.texts[0]!.udpTicket as string, "hex");
+    return { producer, singer, tP, tS };
+  }
+
+  it("the ready message says which UDP port to use; by default the same number as the TCP port", async () => {
+    const s = await relay({ udpPort: undefined });
+    expect(s.udpPort).toBe(s.port);
+    const p = await pc(s);
+    p.say({ t: "create", room: ROOM });
+    await until(() => p.texts.length === 1, "ready");
+    expect(p.last()).toMatchObject({ udpPort: s.port });
+  });
+
+  it("talkback passes both ways, unchanged and without the ticket, once each PC has sent once", async () => {
+    const s = await relay();
+    const { tP, tS } = await room(s);
+    const P = await udpPc();
+    const S = await udpPc();
+    P.send(s, tP); // keep-alives: the relay learns both addresses
+    S.send(s, tS);
+    await until(() => s.stats().udpKeepAlives === 2, "keep-alives");
+
+    const fromSinger = Buffer.from([26, 1, 2, 3, 4, 5]); // stands in for a media packet
+    const fromProducer = Buffer.from([26, 9, 8, 7]);
+    S.send(s, addTicket(tS, fromSinger));
+    P.send(s, addTicket(tP, fromProducer));
+    await until(() => P.got.length === 1 && S.got.length === 1, "talkback both ways");
+    expect(P.got[0]!.data.equals(fromSinger)).toBe(true);
+    expect(S.got[0]!.data.equals(fromProducer)).toBe(true);
+    expect(P.got[0]!.port).toBe(s.udpPort); // it comes from the relay, not from the other PC
+    expect(s.stats().udpForwarded).toBe(2);
+  });
+
+  it("drops talkback with a wrong ticket, a malformed datagram, or before the other PC's address is known", async () => {
+    const s = await relay();
+    const { tP, tS } = await room(s);
+    const P = await udpPc();
+    const S = await udpPc();
+    P.send(s, tP);
+    await until(() => s.stats().udpKeepAlives === 1, "producer known");
+
+    S.send(s, addTicket(makeUdpTicket(), Buffer.from([1, 2, 3]))); // a ticket the relay never gave
+    S.send(s, Buffer.from([1, 2, 3])); // too short to hold a ticket
+    P.send(s, addTicket(tP, Buffer.from([7]))); // the Singer has not sent yet: nowhere to forward
+    await until(() => s.stats().udpDropped === 3, "three drops");
+    expect(P.got.length + S.got.length).toBe(0);
+
+    S.send(s, addTicket(tS, Buffer.from([5]))); // a valid one still works
+    await until(() => P.got.length === 1, "valid packet");
+  });
+
+  it("an old ticket stops working when its PC leaves", async () => {
+    const s = await relay();
+    const { singer, tP, tS } = await room(s);
+    const P = await udpPc();
+    const S = await udpPc();
+    P.send(s, tP);
+    S.send(s, tS);
+    await until(() => s.stats().udpKeepAlives === 2, "both known");
+
+    singer.ws.close();
+    await until(() => s.stats().tickets === 1, "singer gone");
+    S.send(s, addTicket(tS, Buffer.from([1]))); // old Singer ticket
+    P.send(s, addTicket(tP, Buffer.from([2]))); // the Singer's old address is forgotten too
+    await until(() => s.stats().udpDropped === 2, "both dropped");
+    expect(P.got.length + S.got.length).toBe(0);
+  });
+
+  it("follows a PC whose router changes its port (NAT rebinding)", async () => {
+    const s = await relay();
+    const { tP, tS } = await room(s);
+    const P = await udpPc();
+    const S1 = await udpPc();
+    P.send(s, tP);
+    S1.send(s, tS);
+    await until(() => s.stats().udpKeepAlives === 2, "both known");
+
+    const S2 = await udpPc(); // same Singer, new public port
+    S2.send(s, tS);
+    await until(() => s.stats().udpKeepAlives === 3, "new address learned");
+    P.send(s, addTicket(tP, Buffer.from([42])));
+    await until(() => S2.got.length === 1, "delivered to the new port");
+    expect(S1.got.length).toBe(0);
   });
 });
