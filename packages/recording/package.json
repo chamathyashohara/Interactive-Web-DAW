@@ -13,8 +13,11 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {},
+  "dependencies": {
+    "ws": "^8.22.0"
+  },
   "devDependencies": {
-    "@daw/shared": "*"
+    "@daw/shared": "*",
+    "@types/ws": "^8.18.2"
   }
 }
