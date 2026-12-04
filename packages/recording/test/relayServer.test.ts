@@ -59,12 +59,12 @@ describe("relay server: rooms", () => {
     const producer = await pc(s);
     producer.say({ t: "create", room: ROOM });
     await until(() => producer.texts.length === 1, "producer ready");
-    expect(producer.last()).toEqual({ t: "ready", role: "producer", peer: false });
+    expect(producer.last()).toMatchObject({ t: "ready", role: "producer", peer: false });
 
     const singer = await pc(s);
     singer.say({ t: "join", room: ROOM });
     await until(() => singer.texts.length === 1 && producer.texts.length === 2, "join");
-    expect(singer.last()).toEqual({ t: "ready", role: "singer", peer: true });
+    expect(singer.last()).toMatchObject({ t: "ready", role: "singer", peer: true });
     expect(producer.last()).toEqual({ t: "peer", present: true });
 
     const up = tunnel.encodeTunnelFrame({ type: tunnel.TunnelType.Data, stream: 1, channel: tunnel.TunnelChannel.Control, payload: new Uint8Array([1, 2, 3]) });
@@ -171,5 +171,57 @@ describe("relay server: rooms", () => {
     early.ws.send(new Uint8Array([2, 0, 0, 0, 1, 0, 9]));
     await until(() => early.closed, "early closed");
     expect(early.last()).toMatchObject({ t: "error", code: "not-in-room" });
+  });
+});
+
+describe("relay server: UDP tickets (step 2b-2)", () => {
+  it("each PC gets its own UDP ticket in the ready message", async () => {
+    const s = await relay();
+    const producer = await pc(s);
+    producer.say({ t: "create", room: ROOM });
+    await until(() => producer.texts.length === 1, "producer ready");
+    const singer = await pc(s);
+    singer.say({ t: "join", room: ROOM });
+    await until(() => singer.texts.length === 1, "singer ready");
+
+    const pTicket = producer.texts[0]!.udpTicket;
+    const sTicket = singer.texts[0]!.udpTicket;
+    expect(pTicket).toMatch(/^[0-9a-f]{16}$/); // 8 bytes as hex (ticketKey)
+    expect(sTicket).toMatch(/^[0-9a-f]{16}$/);
+    expect(pTicket).not.toBe(sTicket);
+    expect(s.stats().tickets).toBe(2);
+  });
+
+  it("a PC's ticket is forgotten when it leaves, and a rejoining Singer gets a new one", async () => {
+    const s = await relay();
+    const producer = await pc(s);
+    producer.say({ t: "create", room: ROOM });
+    await until(() => producer.texts.length === 1, "producer ready");
+    const singer = await pc(s);
+    singer.say({ t: "join", room: ROOM });
+    await until(() => singer.texts.length === 1, "singer ready");
+    const oldTicket = singer.texts[0]!.udpTicket;
+
+    singer.ws.close();
+    await until(() => s.stats().tickets === 1, "singer ticket forgotten");
+
+    const again = await pc(s);
+    again.say({ t: "join", room: ROOM });
+    await until(() => again.texts.length === 1, "rejoined");
+    expect(again.texts[0]!.udpTicket).toMatch(/^[0-9a-f]{16}$/);
+    expect(again.texts[0]!.udpTicket).not.toBe(oldTicket);
+    expect(s.stats().tickets).toBe(2);
+
+    producer.ws.close();
+    await until(() => s.stats().tickets === 0, "all tickets forgotten");
+  });
+
+  it("a refused join gets no ticket", async () => {
+    const s = await relay();
+    const wrong = await pc(s);
+    wrong.say({ t: "join", room: ROOM }); // no such room
+    await until(() => wrong.closed, "refused");
+    expect(wrong.last()).not.toHaveProperty("udpTicket");
+    expect(s.stats().tickets).toBe(0);
   });
 });

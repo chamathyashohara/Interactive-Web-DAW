@@ -19,6 +19,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { TUNNEL_HEADER_BYTES, TUNNEL_MAX_PAYLOAD } from "../tunnelFrame";
 import { normalizeAddress } from "./clock";
+import { makeUdpTicket, ticketKey } from "./relayUdp";
 
 /** The room key both PCs compute from the pairing code. The prefix makes the hash specific to this use. */
 export function relayRoomKey(pairingCode: string): string {
@@ -37,6 +38,7 @@ export interface RelayServerOptions {
 
 export interface RelayStats {
   rooms: number;
+  tickets: number; // UDP tickets currently valid (one per PC in a room)
   framesForwarded: number;
   framesDropped: number; // a frame arrived while the other PC was absent
   refusedJoins: number;
@@ -53,10 +55,12 @@ interface Room {
 export class RelayServer {
   private wss: WebSocketServer | null = null;
   private rooms = new Map<string, Room>();
+  /** UDP ticket (hex) -> the room and the PC it was given to. Step 2b-3 uses it to route talkback datagrams. */
+  private tickets = new Map<string, { room: Room; role: Role }>();
   private wrongJoins = new Map<string, number[]>(); // ip -> times of wrong joins in the last minute
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly o: Required<Omit<RelayServerOptions, "host">> & { host?: string };
-  private _stats: RelayStats = { rooms: 0, framesForwarded: 0, framesDropped: 0, refusedJoins: 0 };
+  private _stats: RelayStats = { rooms: 0, tickets: 0, framesForwarded: 0, framesDropped: 0, refusedJoins: 0 };
 
   constructor(opts: RelayServerOptions) {
     this.o = {
@@ -70,7 +74,7 @@ export class RelayServer {
   }
 
   stats(): RelayStats {
-    return { ...this._stats, rooms: this.rooms.size };
+    return { ...this._stats, rooms: this.rooms.size, tickets: this.tickets.size };
   }
 
   start(): Promise<void> {
@@ -91,6 +95,7 @@ export class RelayServer {
     this.sweepTimer = null;
     for (const ws of this.wss?.clients ?? []) ws.terminate();
     this.rooms.clear();
+    this.tickets.clear();
     await new Promise<void>((r) => (this.wss ? this.wss.close(() => r()) : r()));
     this.wss = null;
   }
@@ -99,6 +104,7 @@ export class RelayServer {
   private onConnection(ws: WebSocket, ip: string): void {
     let room: Room | null = null;
     let role: Role | null = null;
+    let ticket = ""; // this PC's UDP ticket, given when it joins a room
     const hello = setTimeout(() => refuse(ws, "timeout", "no create/join message arrived in time"), this.o.helloTimeoutMs);
 
     ws.on("message", (data: RawData, isBinary: boolean) => {
@@ -120,11 +126,14 @@ export class RelayServer {
       if (typeof joined === "string") return; // refused (already answered)
       room = joined;
       role = msg.t === "create" ? "producer" : "singer";
-      send(ws, { t: "ready", role, peer: role === "producer" ? room.singer !== null : true });
+      ticket = ticketKey(makeUdpTicket()); // a new ticket for every join, so a rejoining Singer never reuses an old one
+      this.tickets.set(ticket, { room, role });
+      send(ws, { t: "ready", role, peer: role === "producer" ? room.singer !== null : true, udpTicket: ticket });
     });
 
     ws.on("close", () => {
       clearTimeout(hello);
+      if (ticket) this.tickets.delete(ticket); // a ticket is only valid while its PC is connected
       if (room && role) this.leave(room, role, ws);
     });
     ws.on("error", () => ws.terminate());
