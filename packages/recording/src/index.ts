@@ -10,3 +10,4 @@ export type { JbPacket, JitterStats, JbInsert, JbPull } from "./jitterBuffer";
 export * as xfer from "./transferProtocol";
 export * as wav from "./wav";
 export { CaptureClock } from "./captureClock";
+export * as tunnel from "./tunnelFrame";
