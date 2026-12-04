@@ -6,7 +6,8 @@ Design and reasons: `docs/adr/ADR-006-remote-recording-internet-relay.md`. Code:
 
 **Status (4 Dec 2026):** complete on one PC. In the DAW: Remote recording → *Where is the other person?* → **Somewhere else (through a
 server)**. Tested: `apps/desktop/e2e/recording-relay.mjs` (relay program + two real DAW windows, 25/25), service and unit tests.
-**Not yet tested across two real networks** (step 6, below).
+**5 Dec 2026:** relay running on an Azure VM (India South Central, systemd service `rr-relay`); `relay:check` from a home PC in Sri Lanka:
+TCP 10/10 and UDP 100/100 (0 % loss), round trip median ≈ 182 ms. **The two-PC, two-network session (T-22) is still to be done** (section 3).
 
 ## 1. Try it on one PC
 
@@ -32,6 +33,21 @@ IP and the router forwards both ports; many home and mobile connections share ad
 | Login | SSH public key: paste the contents of `%USERPROFILE%\.ssh\rr_relay_ed25519.pub` |
 | Public IP | yes; on Azure set it to **Static** so it does not change after a stop |
 
+**Or with the Azure CLI** (what was used for the step-6 server; `winget install Microsoft.AzureCLI`, then `az login --use-device-code`).
+*Azure for Students* only allows a few regions (`az policy assignment list` shows them; on the SLIIT subscription in Dec 2026:
+indiasouthcentral, eastasia, malaysiawest, indonesiacentral, southafricanorth): **indiasouthcentral** is the closest one offering B2ats_v2.
+
+```bash
+az group create -n rr-relay -l indiasouthcentral
+az vm create -g rr-relay -n rr-relay -l indiasouthcentral --image Canonical:ubuntu-24_04-lts:server:latest --size Standard_B2ats_v2 \
+  --admin-username azureuser --ssh-key-values ~/.ssh/rr_relay_ed25519.pub --public-ip-sku Standard --public-ip-address-allocation static \
+  --storage-sku Premium_LRS --os-disk-size-gb 64 --nsg-rule SSH
+az network nsg rule create -g rr-relay --nsg-name rr-relayNSG -n rr-relay-tcp --priority 1010 --protocol Tcp --destination-port-ranges 52100 --access Allow --direction Inbound
+az network nsg rule create -g rr-relay --nsg-name rr-relayNSG -n rr-relay-udp --priority 1020 --protocol Udp --destination-port-ranges 52100 --access Allow --direction Inbound
+az vm deallocate -g rr-relay -n rr-relay     # when not testing (stops the cost; the static IP stays)
+az vm start -g rr-relay -n rr-relay          # before a test; the service starts by itself
+```
+
 ### 2.2 Open the ports in the cloud's network rules (the step most often missed)
 
 Add **two** inbound rules, from any source:
@@ -49,10 +65,12 @@ Add **two** inbound rules, from any source:
 ```bash
 ssh -i ~/.ssh/rr_relay_ed25519 <user>@<server-ip>      # Azure user: azureuser; Oracle user: ubuntu
 
+# a 1 GiB VM needs swap for npm install
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile && echo "/swapfile none swap sw 0 0" | sudo tee -a /etc/fstab
 sudo apt-get update && sudo apt-get install -y git curl
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs
 git clone --branch feature/recording-relay https://github.com/chamathyashohara/Interactive-Web-DAW.git
-cd Interactive-Web-DAW && npm install
+cd Interactive-Web-DAW && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install --ignore-scripts   # the server needs no Electron or native builds
 cd packages/recording && npx esbuild src/node/relayMain.ts --bundle --platform=node --format=esm --outfile=dist/relay.mjs --external:ws
 
 # Oracle only (its image has its own iptables rules):
