@@ -263,7 +263,10 @@ export class RelayTunnel {
 
   /** A talkback packet from this PC's DAW: ticket in front, to the relay. */
   private fromDaw(d: Buffer, from: dgram.RemoteInfo): void {
-    if (from.address !== this.localAddress) return void this._stats.talkbackDropped++;
+    // Only this PC's DAW may send talkback. On one PC (rehearsal) the Singer's tunnel listens on 127.0.0.2, but Windows sends a packet
+    // addressed to 127.0.0.2 FROM 127.0.0.1, so for a loopback tunnel any loopback source is this PC (nothing else can reach loopback).
+    const fromThisPc = from.address === this.localAddress || (isLoopback(this.localAddress) && isLoopback(from.address));
+    if (!fromThisPc) return void this._stats.talkbackDropped++;
     if (this.o.role === "singer") this.dawUdp = { address: from.address, port: from.port };
     else if (from.port !== this.base + 1) return void this._stats.talkbackDropped++; // Producer: only its DAW's media port
     this.toRelay(addTicket(this.ticket, d));
@@ -338,3 +341,5 @@ function toBytes(d: RawData): Uint8Array {
   if (Array.isArray(d)) return Buffer.concat(d);
   return new Uint8Array(d);
 }
+
+const isLoopback = (a: string): boolean => a.startsWith("127.");

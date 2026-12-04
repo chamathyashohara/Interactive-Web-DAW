@@ -5,9 +5,9 @@ export type MixPreviewEvent = { active: true; label: string; ops: OpBody[]; proj
 import type { ProjectMeta } from "../main/project/workspace";
 import type { IndexEntry } from "@daw/sounds";
 import type { TelemetryState } from "../main/telemetry/telemetryStore";
-import type { LiveState, NetIface, SessionTake, BackingStatus } from "../main/recording/liveRecording";
+import type { LiveState, NetIface, SessionTake, BackingStatus, RelayView } from "../main/recording/liveRecording";
 import type { PluginEntry } from "../main/plugins/pluginScan";
-export type { TelemetryState, LiveState, NetIface, SessionTake, BackingStatus };
+export type { TelemetryState, LiveState, NetIface, SessionTake, BackingStatus, RelayView };
 
 export interface EngineState {
   connected: boolean;
@@ -161,8 +161,9 @@ const api = {
       return () => ipcRenderer.removeListener("live:state", l);
     },
     interfaces: (): Promise<NetIface[]> => ipcRenderer.invoke("live:interfaces"),
-    createSession: (o: { bind: string; port: number; name?: string; mode?: "both" | "vocal" }): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke("live:create", o),
-    join: (o: { host: string; port: number; code: string; name?: string }): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke("live:join", o),
+    /** relay: a relay server address for a different network (internet mode, ADR-006); leave it out on the same network */
+    createSession: (o: { bind: string; port: number; name?: string; mode?: "both" | "vocal"; relay?: string }): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke("live:create", o),
+    join: (o: { host: string; port: number; code: string; name?: string; relay?: string }): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke("live:join", o),
     leave: (): Promise<{ ok: boolean }> => ipcRenderer.invoke("live:leave"),
     setConsent: (on: boolean): Promise<{ ok: boolean }> => ipcRenderer.invoke("live:consent", on),
     setDeliveryConsent: (on: boolean): Promise<{ ok: boolean }> => ipcRenderer.invoke("live:deliveryConsent", on),

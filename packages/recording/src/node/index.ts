@@ -9,3 +9,6 @@ export * from "./captureRecorder";
 export * from "./mediaEndpoint";
 export * from "./backing";
 export * from "./vocalProducerPort";
+export * from "./relayUdp";
+export * from "./relayServer";
+export * from "./relayTunnel";

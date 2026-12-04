@@ -530,18 +530,18 @@ app.whenReady().then(() => {
   const num = (v: unknown, min: number, max: number, fallback: number): number => (typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.trunc(v))) : fallback);
   ipcMain.handle("live:state", () => live.state());
   ipcMain.handle("live:interfaces", () => listInterfaces());
-  ipcMain.handle("live:create", async (_e, o: { bind?: unknown; port?: unknown; name?: unknown; mode?: unknown }) => {
+  ipcMain.handle("live:create", async (_e, o: { bind?: unknown; port?: unknown; name?: unknown; mode?: unknown; relay?: unknown }) => {
     telemetry.record("ui.recording", { action: "create-session" });
-    return live.createSession({ bind: text(o?.bind, 45), port: num(o?.port, 1024, 65531, 52000), name: text(o?.name, 40), mode: o?.mode === "vocal" ? "vocal" : "both" });
+    return live.createSession({ bind: text(o?.bind, 45), port: num(o?.port, 1024, 65531, 52000), name: text(o?.name, 40), mode: o?.mode === "vocal" ? "vocal" : "both", relay: text(o?.relay, 200).trim() || undefined });
   });
   ipcMain.handle("live:syncPlay", (_e, on: unknown) => (live.setSyncPlay(on === true), { ok: true }));
   ipcMain.handle("live:backingReady", (_e, id: unknown) => (typeof id === "string" && live.backingReady(id), { ok: true }));
   ipcMain.handle("live:backingFailed", (_e, id: unknown, why: unknown) => (typeof id === "string" && live.backingFailed(id, text(why, 200)), { ok: true }));
   ipcMain.handle("live:readBacking", (_e, file: unknown) => (typeof file === "string" ? live.readBacking(file) : null));
   ipcMain.on("live:latency", (_e, us: unknown) => { if (typeof us === "number" && Number.isFinite(us)) live.setLatencyUs(Math.min(2_000_000, Math.max(0, us))); });
-  ipcMain.handle("live:join", async (_e, o: { host?: unknown; port?: unknown; code?: unknown; name?: unknown }) => {
+  ipcMain.handle("live:join", async (_e, o: { host?: unknown; port?: unknown; code?: unknown; name?: unknown; relay?: unknown }) => {
     telemetry.record("ui.recording", { action: "join-session" });
-    return live.join({ host: text(o?.host, 45), port: num(o?.port, 1, 65535, 52000), code: text(o?.code, 6), name: text(o?.name, 40) });
+    return live.join({ host: text(o?.host, 45), port: num(o?.port, 1, 65532, 52000), code: text(o?.code, 6), name: text(o?.name, 40), relay: text(o?.relay, 200).trim() || undefined });
   });
   ipcMain.handle("live:leave", async () => { await live.leave(); return { ok: true }; });
   ipcMain.handle("live:consent", (_e, on: unknown) => (live.setConsent(on === true), { ok: true }));

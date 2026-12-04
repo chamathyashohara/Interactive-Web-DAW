@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { wav } from "@daw/recording";
+import { type RelayServer, startRelayServer } from "@daw/recording/node";
 import { LiveRecordingService, listInterfaces, type LiveState } from "./liveRecording";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -148,5 +149,92 @@ describe("LiveRecordingService", () => {
     await singer.svc.leave();
     expect(singer.last().role).toBeNull();
     await until(() => producer.last().snapshot?.peerName === "" || producer.last().snapshot?.link !== 4, 8000, "producer notices");
+  }, 30000);
+});
+
+// Internet mode (ADR-006): the same session, but the two services never connect to each other; both connect OUT to a relay server.
+describe("LiveRecordingService through a relay server (internet mode)", () => {
+  const relays: RelayServer[] = [];
+  afterEach(async () => {
+    await Promise.all(relays.splice(0).map((r) => r.close()));
+  });
+
+  it("runs a whole session through the relay: join by code, talkback over UDP, take, verified copy", async () => {
+    const relay = await startRelayServer({ port: 0, host: "127.0.0.1", udpPort: 0 });
+    relays.push(relay);
+    const server = `127.0.0.1:${relay.port}`;
+    const producer = makeService("producer");
+    const singer = makeService("singer");
+    const port = (nextPort += 5);
+
+    // The Producer's session listens on this PC only; its tunnel opens the room on the relay.
+    expect((await producer.svc.createSession({ bind: "192.0.2.1", port, name: "Prod", relay: server })).ok).toBe(true);
+    expect(producer.last().snapshot!.bindAddress).toBe("127.0.0.1");
+    expect(producer.last().relay).toMatchObject({ server, state: "ready", peer: false });
+    const code = producer.last().snapshot!.pairingCode;
+
+    // The Singer types only the server and the code: no Producer address.
+    expect((await singer.svc.join({ host: "", port, code, name: "Singer", relay: server })).ok).toBe(true);
+    await until(() => producer.last().snapshot?.link === 4 && singer.last().snapshot?.link === 4, 10000, "connected through the relay");
+    await until(() => producer.last().relay.peer, 4000, "producer sees the singer in the room");
+    expect(relay.stats().rooms).toBe(1);
+
+    producer.svc.setConsent(true);
+    singer.svc.setConsent(true);
+    singer.svc.setDeliveryConsent(true);
+    await until(() => producer.last().snapshot?.session === 1 && singer.last().snapshot?.session === 1, 15000, "both ready (clock measured through the relay)");
+
+    // Talkback travels as real UDP through the relay's UDP port, both ways.
+    producer.svc.setTalkback(true, true);
+    singer.svc.setTalkback(true, true);
+    await until(() => producer.last().media?.peerKnown === true && singer.last().media?.running === true, 10000, "media endpoints");
+    singer.svc.liveSend(new Uint8Array([1, 2, 3, 4]), 0, false);
+    await until(() => producer.toRenderer.some(([c]) => c === "live:audio"), 6000, "singer's talkback at the producer");
+    expect([...(producer.toRenderer.find(([c]) => c === "live:audio")![1] as { payload: Uint8Array }).payload]).toEqual([1, 2, 3, 4]);
+    producer.svc.liveSend(new Uint8Array([9, 8, 7]), 0, false);
+    await until(() => singer.toRenderer.some(([c]) => c === "live:audio"), 6000, "producer's talkback at the singer");
+    expect(relay.stats().udpForwarded).toBeGreaterThanOrEqual(2);
+    expect(singer.last().relay.talkbackIn).toBeGreaterThan(0);
+
+    // A coordinated take: each PC records its own microphone; the network only carries the schedule.
+    expect(producer.svc.record()).toBe("");
+    await until(() => producer.last().snapshot?.session === 4 && singer.last().snapshot?.session === 4, 12000, "recording");
+    await sleep(1200);
+    expect(producer.svc.stop()).toBe("");
+    await until(() => producer.last().snapshot?.session === 1 && singer.last().snapshot?.take.localFinalised === true, 12000, "take finished");
+    const mine = producer.last().takes.find((t) => t.kind === "mine")!;
+    const buf = fs.readFileSync(mine.file);
+    expect(wav.inspectWav(new Uint8Array(buf.subarray(0, 4096)), buf.length).ok).toBe(true);
+    expect(producer.last().snapshot!.take.peerFinalised).toBe(true);
+
+    // The verified copy of the Singer's take crosses the relay on the take-copy channel, byte for byte.
+    await until(() => producer.last().takes.some((t) => t.kind === "singer-copy"), 20000, "verified copy through the relay");
+    const copy = producer.last().takes.find((t) => t.kind === "singer-copy")!;
+    const original = singer.last().takes.find((t) => t.kind === "mine")!.file;
+    expect(fs.readFileSync(copy.file).equals(fs.readFileSync(original))).toBe(true);
+
+    // Leaving closes the tunnel and the room.
+    await singer.svc.leave();
+    await producer.svc.leave();
+    expect(producer.last().relay.state).toBe("off");
+    await until(() => relay.stats().rooms === 0, 4000, "room closed on the relay");
+  }, 90000);
+
+  it("explains a wrong code and an unreachable server in words", async () => {
+    const relay = await startRelayServer({ port: 0, host: "127.0.0.1", udpPort: 0 });
+    relays.push(relay);
+    const singer = makeService("singer");
+    const port = (nextPort += 5);
+    const wrong = await singer.svc.join({ host: "", port, code: "123456", relay: `127.0.0.1:${relay.port}` });
+    expect(wrong.ok).toBe(false);
+    expect(wrong.reason).toMatch(/No session with this code/);
+    expect(singer.last().relay.state).toBe("off");
+
+    const closed = relay.port;
+    await relay.close();
+    relays.splice(0);
+    const gone = await singer.svc.join({ host: "", port, code: "123456", relay: `127.0.0.1:${closed}` });
+    expect(gone.ok).toBe(false);
+    expect(gone.reason).toMatch(/server cannot be reached/i);
   }, 30000);
 });

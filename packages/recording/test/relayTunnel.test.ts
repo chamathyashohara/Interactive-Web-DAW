@@ -178,10 +178,22 @@ describe("relay tunnel: talkback over real UDP (step 3c)", () => {
     const { singer } = await setup();
     const stranger = dgram.createSocket("udp4");
     cleanup.push(() => stranger.close());
-    // send to the tunnel's OUTWARD socket is not possible without knowing it; send to its local port from a non-DAW address instead
     await new Promise<void>((r) => stranger.bind(0, P_ADDR, () => r()));
-    stranger.send(Buffer.from("fake"), (singer as unknown as { base: number }).base + 1, S_ADDR);
+    // A stranger who found the tunnel's relay-facing (OUTWARD) port sends fake talkback: it must not reach the DAW.
+    const outwardPort = (singer as unknown as { outward: dgram.Socket }).outward.address().port;
+    stranger.send(Buffer.from("fake talkback"), outwardPort, "127.0.0.1");
     await until(() => singer.stats().talkbackDropped === 1, "dropped");
-    expect(singer.stats().talkbackToRelay).toBe(0);
+    expect(singer.stats().talkbackFromRelay).toBe(0);
+  });
+
+  it("on one PC, accepts its own DAW's talkback even though Windows sends it from 127.0.0.1 to the tunnel on 127.0.0.2", async () => {
+    const { singer, base } = await setup();
+    const daw = dgram.createSocket("udp4");
+    cleanup.push(() => daw.close());
+    // Like the Singer's MediaEndpoint: an unbound socket connected to the tunnel's local talkback port.
+    await new Promise<void>((r) => daw.connect(base + 1, S_ADDR, () => r()));
+    daw.send(Buffer.from([1, 2, 3]));
+    await until(() => singer.stats().talkbackToRelay === 1, "forwarded to the relay");
+    expect(singer.stats().talkbackDropped).toBe(0);
   });
 });

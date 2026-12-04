@@ -6,7 +6,7 @@ import { ticksToSeconds } from "@daw/shared";
 
 type ReceiverReport = media.ReceiverReport;
 import {
-  BackingServer, CaptureRecorderPort, JsonlFileLogger, MediaEndpoint, SessionController, VocalProducerPort, downloadBacking, sha256OfFile,
+  BackingServer, CaptureRecorderPort, JsonlFileLogger, MediaEndpoint, RelayTunnel, SessionController, VocalProducerPort, downloadBacking, relayUrl, sha256OfFile,
   type ControllerSnapshot, type EndpointStats, type IncomingAudio, type PortTakeSpec, type RecorderPort, type TransferView,
   teeLogger, type Logger, MemoryLogger,
 } from "@daw/recording/node";
@@ -50,6 +50,19 @@ export interface BackingStatus {
   stale: boolean;
 }
 
+/** Internet mode (ADR-006): this PC reaches the other one through a relay server instead of directly on the same network. */
+export interface RelayView {
+  /** the server as the user typed it; "" = same network (no relay) */
+  server: string;
+  state: "off" | "connecting" | "ready" | "lost";
+  /** Producer: the Singer is in the room on the relay */
+  peer: boolean;
+  detail: string;
+  talkbackOut: number;
+  talkbackIn: number;
+}
+const NO_RELAY: RelayView = { server: "", state: "off", peer: false, detail: "", talkbackOut: 0, talkbackIn: 0 };
+
 export interface LiveState {
   role: Role | null;
   snapshot: ControllerSnapshot | null;
@@ -67,6 +80,7 @@ export interface LiveState {
   syncPlay: boolean;
   /** producer: the song position (ticks) Record would start from */
   startTick: number;
+  relay: RelayView;
 }
 
 /** What the service needs from the rest of the DAW (the project, the audio engine and its transport). */
@@ -151,6 +165,8 @@ export class LiveRecordingService {
 
   // ---- backing track: producer ----
   private server: BackingServer | null = null;
+  private tunnel: RelayTunnel | null = null;
+  private relay: RelayView = { ...NO_RELAY };
   private rendering = false;
   private backingFp = "";
   private pendingFp = "";
@@ -190,6 +206,7 @@ export class LiveRecordingService {
     this.endpoint = null;
     this.server?.stop();
     this.server = null;
+    await this.stopTunnel();
     this.scheduledTimers.forEach(clearTimeout);
     this.scheduledTimers.clear();
     await this.controller?.shutdown();
@@ -269,14 +286,57 @@ export class LiveRecordingService {
     this.notes.clear();
     this.opts.toRenderer("live:stopBacking", null);
     await c?.shutdown();
+    await this.stopTunnel();
+  }
+
+  // ---- internet mode: the relay tunnel (ADR-006) ----
+
+  /**
+   * Connects this PC to the relay and joins the room named by the pairing code. Returns "" or an error in words.
+   * The Singer's tunnel listens where its DAW will join; on one PC (trying it alone) the Producer already has 127.0.0.1, so 127.0.0.2 is used.
+   */
+  private async startTunnel(role: "producer" | "singer", server: string, code: string, port: number): Promise<{ error: string; local: string }> {
+    if (!relayUrl(server)) return { error: `"${server}" is not a server address. Use the address the relay runs on, for example relay.example.org or 203.0.113.7:52100.`, local: "" };
+    this.relay = { ...NO_RELAY, server, state: "connecting", detail: "Connecting to the server…" };
+    this.push(true);
+    for (const local of role === "producer" ? ["127.0.0.1"] : ["127.0.0.1", "127.0.0.2"]) {
+      const t = new RelayTunnel({ relay: server, pairingCode: code, role, basePort: port, localAddress: local, log: this.logger });
+      const err = await t.start();
+      if (!err) {
+        this.tunnel = t;
+        t.onEvent = (e) => {
+          if (this.tunnel !== t) return;
+          if (e.kind === "peer") this.relay = { ...this.relay, peer: e.present };
+          else this.relay = { ...this.relay, state: "lost", peer: false, detail: `The connection to the server was lost (${e.text}). Leave the session and connect again.` };
+          this.push(true);
+        };
+        this.relay = { ...this.relay, state: "ready", peer: t.peerPresent || role === "singer", detail: "Connected to the server." };
+        return { error: "", local };
+      }
+      if (!/EADDRINUSE|address already in use/i.test(err)) {
+        this.relay = { ...NO_RELAY };
+        return { error: explainRelayError(err), local: "" };
+      }
+    }
+    this.relay = { ...NO_RELAY };
+    return { error: `Ports ${port}-${port + 3} are in use on this PC. Close the other program or session that uses them, then try again.`, local: "" };
+  }
+
+  private async stopTunnel(): Promise<void> {
+    const t = this.tunnel;
+    this.tunnel = null;
+    this.relay = { ...NO_RELAY };
+    await t?.stop();
   }
 
   /**
    * Producer: open the session on one network address.
    * mode "vocal": the singer sings over the arrangement and only the singer is recorded; "both": each PC records its own microphone.
    */
-  async createSession(opts: { bind: string; port: number; name?: string; mode?: "both" | "vocal" }): Promise<{ ok: boolean; reason?: string }> {
+  async createSession(opts: { bind: string; port: number; name?: string; mode?: "both" | "vocal"; relay?: string }): Promise<{ ok: boolean; reason?: string }> {
     await this.dispose();
+    // Internet mode: the session listens on this PC only; the tunnel brings the Singer in from the relay.
+    if (opts.relay) opts = { ...opts, bind: "127.0.0.1" };
     if (opts.name?.trim()) this.name = opts.name.trim();
     this.error = "";
     const host = this.opts.host;
@@ -299,6 +359,15 @@ export class LiveRecordingService {
     }
     this.controller = c;
     this.role = "producer";
+    if (opts.relay) {
+      const t = await this.startTunnel("producer", opts.relay, c.snapshot().pairingCode, opts.port);
+      if (t.error) {
+        await this.dispose();
+        this.error = t.error;
+        this.push(true);
+        return { ok: false, reason: t.error };
+      }
+    }
     if (this.mode === "vocal") {
       const server = new BackingServer(opts.bind, opts.port + 3, this.logger);
       const serr = await server.start();
@@ -313,14 +382,26 @@ export class LiveRecordingService {
     return { ok: true };
   }
 
-  async join(opts: { host: string; port: number; code: string; name?: string }): Promise<{ ok: boolean; reason?: string }> {
+  async join(opts: { host: string; port: number; code: string; name?: string; relay?: string }): Promise<{ ok: boolean; reason?: string }> {
     await this.dispose();
     if (opts.name?.trim()) this.name = opts.name.trim();
     this.error = "";
+    let host = opts.host;
+    if (opts.relay) {
+      // Internet mode: first reach the Producer's room on the relay, then join "the producer" at this PC's own tunnel.
+      const t = await this.startTunnel("singer", opts.relay, opts.code, opts.port);
+      if (t.error) {
+        this.error = t.error;
+        this.push(true);
+        return { ok: false, reason: t.error };
+      }
+      host = t.local;
+    }
     const c = this.makeController("performer", this.port);
-    const err = await c.join(opts.host, opts.port, opts.code);
+    const err = await c.join(host, opts.port, opts.code);
     if (err) {
       void c.shutdown();
+      await this.stopTunnel();
       this.error = err;
       this.push(true);
       return { ok: false, reason: err };
@@ -377,7 +458,20 @@ export class LiveRecordingService {
     return r;
   }
   stop(): string { return this.act((c) => (c.role === "producer" ? c.stopTake() : c.stopAndSave()), "no session"); }
-  newCode(): string { return this.act((c) => c.newPairingCode(), ""); }
+  newCode(): string {
+    const code = this.act((c) => c.newPairingCode(), "");
+    // Internet mode: the room on the relay is named by the code, so it moves to the new one.
+    if (code && this.tunnel && this.role === "producer") {
+      const { server } = this.relay;
+      const port = this.controller?.snapshot().port ?? 52000;
+      void this.stopTunnel().then(async () => {
+        const t = await this.startTunnel("producer", server, code, port);
+        if (t.error) this.error = t.error;
+        this.push(true);
+      });
+    }
+    return code;
+  }
   setLead(ms: number, auto: boolean): void { this.act((c) => { c.setStartLeadMs(ms); c.setAutoStartLead(auto); }, undefined); }
   setAutoTransfer(on: boolean): void {
     this.autoTransfer = on;
@@ -719,6 +813,7 @@ export class LiveRecordingService {
       backing,
       syncPlay: this.syncPlayOn,
       startTick: this.opts.host?.tick() ?? 0,
+      relay: this.tunnel ? { ...this.relay, talkbackOut: this.tunnel.stats().talkbackToRelay, talkbackIn: this.tunnel.stats().talkbackFromRelay } : this.relay,
     };
   }
 
@@ -736,3 +831,12 @@ export class LiveRecordingService {
   }
 }
 
+/** The tunnel's errors in the words a user can act on. */
+function explainRelayError(err: string): string {
+  if (/no session/i.test(err)) return "No session with this code on the server. Check the code with the Producer (a code works once and lasts 10 minutes).";
+  if (/too many/i.test(err)) return "Too many wrong codes from this network. Wait a minute, then try again.";
+  if (/already open|room-taken/i.test(err)) return "This code is already in use on the server. Press New code, then try again.";
+  if (/cannot reach/i.test(err)) return `The server cannot be reached. Check the address, that the relay is running, and that its TCP port is open. (${err})`;
+  if (/room-full|already in this session/i.test(err)) return "Another Singer is already in this session.";
+  return err;
+}
