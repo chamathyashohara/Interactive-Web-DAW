@@ -55,8 +55,8 @@ export function encodeTunnelFrame(f: TunnelFrame): Uint8Array {
 export function decodeTunnelFrame(b: Uint8Array): TunnelFrame | { error: string } {
   if (b.length < TUNNEL_HEADER_BYTES) return { error: `frame too short (${b.length} B)` };
   if (b.length > TUNNEL_HEADER_BYTES + TUNNEL_MAX_PAYLOAD) return { error: `frame too long (${b.length} B)` };
-  const type = b[0];
-  const channel = b[5];
+  const type = b[0]!; // safe: the length check above guarantees bytes 0..5 exist
+  const channel = b[5]!;
   if (!isType(type)) return { error: `unknown frame type ${type}` };
   if (!isChannel(channel)) return { error: `unknown channel ${channel}` };
   const payload = b.subarray(TUNNEL_HEADER_BYTES);
