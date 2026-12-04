@@ -11,6 +11,13 @@ const uuid = () => crypto.randomUUID();
 const kb = (bytes: number) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const copy = (text: string) => void navigator.clipboard?.writeText(text).catch(() => {});
+/** The relay server last used for internet mode (ADR-006), remembered on this PC. */
+const loadServer = (): string => {
+  try { return localStorage.getItem("rr.relayServer") ?? ""; } catch { return ""; }
+};
+const saveServer = (v: string): void => {
+  try { localStorage.setItem("rr.relayServer", v); } catch { /* storage may be unavailable */ }
+};
 
 /** What the Producer hands to the Singers: where the session is and the pairing code. */
 interface RoomLink {
@@ -136,6 +143,9 @@ export function RecordingPanel() {
   const [name, setName] = useState("");
   const [host, setHost] = useState("");
   const [code, setCode] = useState("");
+  /** Where the other person is: on this network (direct) or on another network (through the relay server). */
+  const [where, setWhere] = useState<"lan" | "relay">(() => (loadServer() ? "relay" : "lan"));
+  const [server, setServer] = useState(loadServer);
   const [mode, setMode] = useState<"vocal" | "both">("vocal");
   const [latencyMs, setLatencyMs] = useState("");
   const [talk, setTalk] = useState(false);
@@ -152,6 +162,8 @@ export function RecordingPanel() {
   const recording = state === SessionState.Recording;
   const vocal = live?.mode === "vocal";
   const backing = live?.backing;
+  const relay = live?.relay;
+  const viaServer = !!relay?.server;
   const takeBusy = state === SessionState.Armed || state === SessionState.Scheduled || state === SessionState.Recording || state === SessionState.Stopping || state === SessionState.Finalising;
 
   useEffect(() => {
@@ -208,14 +220,18 @@ export function RecordingPanel() {
   const createSession = async () => {
     setMessage("");
     setBusy("create");
-    const r = await window.daw.live.createSession({ bind, port: Number(port), name: name.trim() || undefined, mode });
+    const relayServer = where === "relay" ? server.trim() : "";
+    if (relayServer) saveServer(relayServer);
+    const r = await window.daw.live.createSession({ bind, port: Number(port), name: name.trim() || undefined, mode, relay: relayServer || undefined });
     setBusy("");
     if (!r.ok) setMessage(r.reason ?? "The session could not be created.");
   };
-  const join = async (h = host, p = port, c = code) => {
+  /** relay: the relay server for a Singer on another network; "" joins directly on this network. */
+  const join = async (h = host, p = port, c = code, relayServer = where === "relay" ? server.trim() : "") => {
     setMessage("");
     setBusy("join");
-    const r = await window.daw.live.join({ host: h.trim(), port: Number(p), code: c.trim(), name: name.trim() || undefined });
+    if (relayServer) saveServer(relayServer);
+    const r = await window.daw.live.join({ host: relayServer ? "" : h.trim(), port: Number(p), code: c.trim(), name: name.trim() || undefined, relay: relayServer || undefined });
     setBusy("");
     if (!r.ok) setMessage(r.reason ?? "Could not join.");
   };
@@ -310,7 +326,7 @@ export function RecordingPanel() {
               <div className="mb-1 text-[11px] text-slate-400">
                 You are the <b className="text-slate-200">Producer</b>. Tell the singer:
               </div>
-              {([["Address", snap.bindAddress, "host"], ["Port", String(snap.port), "port"], ["Pairing code", snap.pairingCode, "code"]] as const).map(([label, value, id]) => (
+              {([[viaServer ? "Server" : "Address", viaServer ? relay!.server : snap.bindAddress, viaServer ? "server" : "host"], ["Port", String(snap.port), "port"], ["Pairing code", snap.pairingCode, "code"]] as const).map(([label, value, id]) => (
                 <div key={label} className="flex items-center justify-between gap-2 py-0.5">
                   <span className="text-slate-400">{label}</span>
                   <button className="hw-field px-2 py-0.5 font-mono text-[13px]" onClick={() => copy(value)} title="Copy" data-testid={`rec-${id}`}>
@@ -327,7 +343,16 @@ export function RecordingPanel() {
             </div>
           ) : (
             <div className="text-[11px] text-slate-400" data-testid="rec-session">
-              You are the <b className="text-slate-200">Singer</b>, joined to {snap.bindAddress}:{snap.port}
+              You are the <b className="text-slate-200">Singer</b>, {viaServer ? <>joined through the server {relay!.server}</> : <>joined to {snap.bindAddress}:{snap.port}</>}
+            </div>
+          )}
+          {viaServer && (
+            <div className={`mt-1 text-[11px] ${relay!.state === "lost" ? "text-amber-200" : "text-slate-400"}`} data-testid="rec-relay">
+              <b>Through the server:</b>{" "}
+              {relay!.state === "ready"
+                ? role === "producer" ? (relay!.peer ? "the singer is in the room" : "waiting for the singer to join") : "connected"
+                : relay!.detail}
+              {relay!.talkbackOut + relay!.talkbackIn > 0 && ` · talkback ${relay!.talkbackOut} sent, ${relay!.talkbackIn} received`}
             </div>
           )}
           {vocal && backing && backing.phase !== "off" && (
@@ -339,7 +364,7 @@ export function RecordingPanel() {
           )}
           {connected && (
             <div className="mt-1 text-[12px] text-emerald-300" data-testid="rec-peer">
-              {snap.peerName || "The other person"} is connected ({snap.peerAddress})
+              {snap.peerName || "The other person"} is connected ({viaServer ? "through the server" : snap.peerAddress})
             </div>
           )}
           <button className="hw-btn mt-2 w-full py-1 text-xs" disabled={takeBusy} onClick={() => void leave()} data-testid="rec-leave" title={takeBusy ? "Stop the take first" : "End the session"}>
@@ -361,6 +386,22 @@ export function RecordingPanel() {
           </button>
         </div>
         {choice && <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name (shown to the other person)" className="hw-field mb-1.5 w-full px-2 py-1 text-[12px]" data-testid="rec-name" />}
+        {choice && (
+          <div className="mb-1.5" data-testid="rec-where">
+            <div className="mb-1 text-[11px] text-slate-400">Where is the other person?</div>
+            <div className="flex gap-1.5">
+              <button className={`hw-btn flex-1 py-1 text-[11px] ${where === "lan" ? "hw-go" : ""}`} aria-pressed={where === "lan"} onClick={() => setWhere("lan")} data-testid="rec-where-lan">
+                On this network
+              </button>
+              <button className={`hw-btn flex-1 py-1 text-[11px] ${where === "relay" ? "hw-go" : ""}`} aria-pressed={where === "relay"} onClick={() => setWhere("relay")} data-testid="rec-where-relay">
+                Somewhere else (through a server)
+              </button>
+            </div>
+            {where === "relay" && (
+              <input value={server} onChange={(e) => setServer(e.target.value)} placeholder="Relay server, e.g. 203.0.113.7:52100" className="hw-field mt-1 w-full px-2 py-1 text-[12px]" data-testid="rec-server-in" />
+            )}
+          </div>
+        )}
         {choice === "producer" && (
           <>
             <div className="mb-1.5 space-y-0.5" data-testid="rec-mode">
@@ -374,35 +415,43 @@ export function RecordingPanel() {
               </label>
             </div>
             <div className="mb-1 flex gap-1.5">
-              <select className="hw-field min-w-0 flex-1 px-1 py-1 text-[12px]" value={bind} onChange={(e) => setBind(e.target.value)} data-testid="rec-network">
-                {ifaces.map((i) => (
-                  <option key={i.address} value={i.address}>{i.address} · {i.label}</option>
-                ))}
-              </select>
+              {where === "lan" ? (
+                <select className="hw-field min-w-0 flex-1 px-1 py-1 text-[12px]" value={bind} onChange={(e) => setBind(e.target.value)} data-testid="rec-network">
+                  {ifaces.map((i) => (
+                    <option key={i.address} value={i.address}>{i.address} · {i.label}</option>
+                  ))}
+                </select>
+              ) : (
+                <span className="flex-1 self-center text-[11px] text-slate-400">Port (the singer uses the same one)</span>
+              )}
               <input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, "").slice(0, 5))} className="hw-field w-[64px] px-2 py-1 text-[12px]" aria-label="Port" data-testid="rec-port-in" />
             </div>
-            <button className="hw-btn hw-go w-full py-1.5 text-xs" disabled={!bind || busy === "create"} onClick={() => void createSession()} data-testid="rec-create">
+            <button className="hw-btn hw-go w-full py-1.5 text-xs" disabled={(where === "lan" ? !bind : !server.trim()) || busy === "create"} onClick={() => void createSession()} data-testid="rec-create">
               Create session
             </button>
-            <p className="mt-1 text-[11px] text-slate-500">Everyone must be on the same network. Ports {port}, {Number(port) + 1} and {Number(port) + 2} are used.</p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              {where === "lan"
+                ? `Everyone must be on the same network. Ports ${port}, ${Number(port) + 1}, ${Number(port) + 2} and ${Number(port) + 3} are used.`
+                : "Both PCs connect out to the server, so nothing needs opening on your router. Tell the singer the server, the port and the pairing code."}
+            </p>
           </>
         )}
         {choice === "performer" && (
           <>
-            {roomLink && !iAmSharing && (
+            {where === "lan" && roomLink && !iAmSharing && (
               <div className="mb-2 rounded bg-emerald-500/10 p-2" data-testid="rec-room-link">
                 <div className="mb-1 text-[12px] text-slate-200">{roomOwner} is recording in this room.</div>
-                <button className="hw-btn hw-go w-full py-1.5 text-xs" disabled={busy === "join"} onClick={() => void join(roomLink.host, String(roomLink.port), roomLink.code)} data-testid="rec-room-join">
+                <button className="hw-btn hw-go w-full py-1.5 text-xs" disabled={busy === "join"} onClick={() => void join(roomLink.host, String(roomLink.port), roomLink.code, "")} data-testid="rec-room-join">
                   Join {roomOwner}'s session
                 </button>
               </div>
             )}
-            <input value={host} onChange={(e) => setHost(e.target.value)} placeholder="Producer address (e.g. 192.168.1.5)" className="hw-field mb-1 w-full px-2 py-1 text-[12px]" data-testid="rec-host-in" />
+            {where === "lan" && <input value={host} onChange={(e) => setHost(e.target.value)} placeholder="Producer address (e.g. 192.168.1.5)" className="hw-field mb-1 w-full px-2 py-1 text-[12px]" data-testid="rec-host-in" />}
             <div className="mb-1 flex gap-1.5">
               <input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, "").slice(0, 5))} className="hw-field w-[64px] px-2 py-1 text-[12px]" aria-label="Port" data-testid="rec-port-join" />
               <input value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} inputMode="numeric" placeholder="6-digit pairing code" className="hw-field min-w-0 flex-1 px-2 py-1 font-mono text-[12px]" data-testid="rec-code-in" />
             </div>
-            <button className="hw-btn hw-go w-full py-1.5 text-xs" disabled={!host.trim() || code.length !== 6 || busy === "join"} onClick={() => void join()} data-testid="rec-join">
+            <button className="hw-btn hw-go w-full py-1.5 text-xs" disabled={(where === "lan" ? !host.trim() : !server.trim()) || code.length !== 6 || busy === "join"} onClick={() => void join()} data-testid="rec-join">
               Join
             </button>
           </>
