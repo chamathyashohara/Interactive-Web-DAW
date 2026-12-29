@@ -57,6 +57,29 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
     expect(p.state().baseRttMs).toBe(300);
   });
 
+  it("while no copy is running, round-trip swings change nothing (only the base is kept up to date)", () => {
+    const p = new BulkPacer({ startRate: 100_000 });
+    p.onRtt(120, false);
+    for (const r of [900, 2000, 10_000, 350, 125]) p.onRtt(r, false); // the hotspot stall seen in T-22b, with no copy running
+    const s = p.state();
+    expect(s.rate).toBe(100_000);
+    expect(s.decreases).toBe(0);
+    expect(s.slowStart).toBe(true);
+    expect(s.baseRttMs).toBe(120);
+  });
+
+  it("a copy after a pause starts with slow start again, from at least the start rate", () => {
+    const p = new BulkPacer({ startRate: 100_000, minRate: 16_384 });
+    p.onRtt(200);
+    for (let i = 0; i < 20; i++) p.onRtt(3000); // the last copy ended on a bad link: floor
+    expect(p.state().rate).toBe(16_384);
+    p.restartAfterIdle();
+    expect(p.state().rate).toBe(100_000);
+    expect(p.state().slowStart).toBe(true);
+    p.onRtt(205);
+    expect(p.state().rate).toBe(200_000);
+  });
+
   it("ignores impossible measurements", () => {
     const p = new BulkPacer({ startRate: 100_000 });
     p.onRtt(Number.NaN);

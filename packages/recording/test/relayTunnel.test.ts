@@ -8,6 +8,15 @@ import { RelayTunnel, relayUrl, type TunnelEvent } from "../src/node/relayTunnel
 // One PC stands in for two: the Producer's DAW and tunnel use 127.0.0.1, the Singer's DAW and tunnel use 127.0.0.2.
 const P_ADDR = "127.0.0.1";
 const S_ADDR = "127.0.0.2";
+// Windows and Linux answer on all of 127.0.0.0/8; macOS has only 127.0.0.1 unless an alias is added
+// (sudo ifconfig lo0 alias 127.0.0.2 up). Without it these tests cannot run, so they are skipped with this reason instead of failing.
+const secondLoopback = await new Promise<boolean>((resolve) => {
+  const probe = net.createServer();
+  probe.once("error", () => resolve(false));
+  probe.listen(0, S_ADDR, () => probe.close(() => resolve(true)));
+});
+const needs2 = secondLoopback ? describe : describe.skip;
+if (!secondLoopback) console.warn(`relayTunnel tests skipped: ${S_ADDR} is not a loopback address on this machine (macOS: sudo ifconfig lo0 alias ${S_ADDR} up)`);
 const CODE = "482913";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cleanup: Array<() => unknown> = [];
@@ -81,7 +90,7 @@ describe("relayUrl", () => {
   });
 });
 
-describe("relay tunnel: TCP channels (steps 3a/3b)", () => {
+needs2("relay tunnel: TCP channels (steps 3a/3b)", () => {
   it("the Singer's DAW reaches the Producer's DAW through both tunnels and the relay", async () => {
     const { base } = await setup();
     const daw = await fakeProducerDaw(base);
@@ -168,7 +177,7 @@ describe("relay tunnel: TCP channels (steps 3a/3b)", () => {
   });
 });
 
-describe("relay tunnel: talkback over real UDP (step 3c)", () => {
+needs2("relay tunnel: talkback over real UDP (step 3c)", () => {
   it("talkback goes both ways and each DAW sees it from the address it expects", async () => {
     const { base, producer, singer } = await setup();
     // The Producer's DAW: its media socket on base+1, learning the performer from the first datagram (as MediaEndpoint does).

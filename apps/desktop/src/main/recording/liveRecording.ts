@@ -68,6 +68,12 @@ export interface RelayView {
   bulkQueued: number;
   bulkRateCuts: number;
 }
+/**
+ * Internet mode (through the relay): the link timings of the LAN are too short. In T-22b a hotspot stall of a few seconds hit the 3 s
+ * handshake limit, and a first join is not retried, so the Singer had to join again by hand. Both PCs use the same values.
+ */
+const INTERNET_LINK_TIMINGS = { connectTimeoutMs: 10000, handshakeTimeoutMs: 10000, linkLostAfterMs: 10000 } as const;
+
 const NO_RELAY: RelayView = { server: "", state: "off", peer: false, detail: "", talkbackOut: 0, talkbackIn: 0, rttMs: 0, baseRttMs: 0, bulkRate: 0, bulkQueued: 0, bulkRateCuts: 0 };
 
 export interface LiveState {
@@ -257,10 +263,11 @@ export class LiveRecordingService {
 
   // ---- session ----
 
-  private makeController(role: Role, port: RecorderPort): SessionController {
+  private makeController(role: Role, port: RecorderPort, internet = false): SessionController {
     const c = new SessionController(
       {
         role, appVersion: this.opts.appVersion, displayName: this.name || (role === "producer" ? "Producer" : "Singer"), autoTransfer: this.autoTransfer,
+        link: internet ? INTERNET_LINK_TIMINGS : undefined,
         receivedRoot: path.join(this.port.recordingsRoot, "received"),
         hooks: role === "performer" ? this.singerHooks() : undefined,
       },
@@ -355,7 +362,7 @@ export class LiveRecordingService {
           onEnd: (spec) => this.onVocalTakeEnd(spec),
         })
       : this.port;
-    const c = this.makeController("producer", port);
+    const c = this.makeController("producer", port, !!opts.relay);
     c.setMode(this.mode);
     const err = await c.createSession(opts.bind, opts.port);
     if (err) {
@@ -404,7 +411,7 @@ export class LiveRecordingService {
       }
       host = t.local;
     }
-    const c = this.makeController("performer", this.port);
+    const c = this.makeController("performer", this.port, !!opts.relay);
     const err = await c.join(host, opts.port, opts.code);
     if (err) {
       void c.shutdown();

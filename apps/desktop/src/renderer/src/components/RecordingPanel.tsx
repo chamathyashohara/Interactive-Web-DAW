@@ -357,7 +357,7 @@ export function RecordingPanel() {
                 <span data-testid="rec-relay-link">
                   {` · round trip to the server ${relay!.rttMs} ms (best ${relay!.baseRttMs} ms)`}
                   {relay!.bulkQueued > 0 && ` · sending a copy at ${Math.round(relay!.bulkRate / 1024)} KB/s, ${Math.round(relay!.bulkQueued / 1024)} KB waiting`}
-                  {relay!.bulkRateCuts > 0 && ` · slowed ${relay!.bulkRateCuts}× to keep talkback clear`}
+                  {relay!.bulkQueued > 0 && relay!.bulkRateCuts > 0 && ` (slowed ${relay!.bulkRateCuts}× so far to keep talkback clear)`}
                 </span>
               )}
             </div>

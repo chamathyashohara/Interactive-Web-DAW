@@ -71,6 +71,8 @@ const BULK_QUEUE_HIGH = 256 << 10; // stop reading a local bulk connection above
 const BULK_QUEUE_LOW = 64 << 10; // ...and read it again below this
 const BULK_TICK_MS = 10;
 const RTT_PROBE_MS = 500;
+const BULK_ACTIVE_MS = 2000; // bulk data sent within this long = a copy is running (the pacer may change the rate)
+const BULK_IDLE_RESTART_MS = 5000; // a copy that starts after this long idle begins with slow start again
 const isBulk = (c: TunnelChannel): boolean => c === TunnelChannel.TakeCopy || c === TunnelChannel.Backing;
 
 export class RelayTunnel {
@@ -93,6 +95,7 @@ export class RelayTunnel {
   private bulkTimer: NodeJS.Timeout | null = null;
   private probeTimer: NodeJS.Timeout | null = null;
   private pingSentAt = 0;
+  private lastBulkAt = 0; // performance.now() of the last bulk frame sent, 0 = never
   private _stats: TunnelStats = {
     connectionsOpened: 0, connectionsClosed: 0, framesSent: 0, framesReceived: 0, framesRefused: 0,
     talkbackToRelay: 0, talkbackFromRelay: 0, talkbackDropped: 0,
@@ -153,7 +156,7 @@ export class RelayTunnel {
     ws.on("error", (e) => (this.lastError = `relay connection: ${e.message}`));
     // Round trip to the relay twice a second (the relay answers pings by itself): this is what the bulk pacer steers by.
     ws.on("pong", () => {
-      if (this.pingSentAt) this.pacer.onRtt(performance.now() - this.pingSentAt);
+      if (this.pingSentAt) this.pacer.onRtt(performance.now() - this.pingSentAt, this.bulkActive());
       this.pingSentAt = 0;
     });
     this.probeTimer = setInterval(() => {
@@ -161,7 +164,7 @@ export class RelayTunnel {
       if (this.pingSentAt) {
         // The last ping is still out. Its round trip is at least this long already, so tell the pacer (it slows bulk data down).
         const waited = performance.now() - this.pingSentAt;
-        if (waited > 1000) this.pacer.onRtt(waited);
+        if (waited > 1000) this.pacer.onRtt(waited, this.bulkActive());
         return;
       }
       this.pingSentAt = performance.now();
@@ -242,10 +245,16 @@ export class RelayTunnel {
 
   /** Bulk data waits in its own queue; pumpBulk() sends it when the pacer and the WebSocket allow. */
   private queueBulk(type: TunnelType, stream: number, channel: TunnelChannel, payload: Uint8Array = new Uint8Array(0)): void {
+    if (!this.bulkQueue.length && (this.lastBulkAt === 0 || performance.now() - this.lastBulkAt > BULK_IDLE_RESTART_MS)) this.pacer.restartAfterIdle();
     const frame = encodeTunnelFrame({ type, stream, channel, payload });
     this.bulkQueue.push(frame);
     this.bulkBytes += frame.length;
     this.pumpBulk();
+  }
+
+  /** A copy is running: data is waiting, or some went out in the last two seconds. */
+  private bulkActive(): boolean {
+    return this.bulkBytes > 0 || (this.lastBulkAt > 0 && performance.now() - this.lastBulkAt < BULK_ACTIVE_MS);
   }
 
   private pumpBulk(): void {
@@ -259,6 +268,7 @@ export class RelayTunnel {
       this.bulkBytes -= frame.length;
       ws.send(frame);
       this._stats.framesSent++;
+      this.lastBulkAt = now;
     }
     if (this.bulkBytes < BULK_QUEUE_LOW && this.bulkPaused.size) {
       for (const s of this.bulkPaused) s.resume();

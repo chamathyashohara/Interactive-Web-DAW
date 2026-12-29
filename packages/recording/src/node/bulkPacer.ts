@@ -36,6 +36,7 @@ export class BulkPacer {
   private readonly min: number;
   private readonly max: number;
   private readonly window: number;
+  private readonly start: number;
   private rate: number;
   private rtts: number[] = [];
   private lastRtt = 0;
@@ -49,15 +50,21 @@ export class BulkPacer {
     this.min = o.minRate ?? 16 << 10;
     this.max = o.maxRate ?? 8 << 20;
     this.window = o.baseWindow ?? 120;
-    this.rate = Math.min(this.max, Math.max(this.min, o.startRate ?? 256 << 10));
+    this.start = Math.min(this.max, Math.max(this.min, o.startRate ?? 256 << 10));
+    this.rate = this.start;
   }
 
-  /** One round-trip measurement to the relay, in ms. */
-  onRtt(rttMs: number): void {
+  /**
+   * One round-trip measurement to the relay, in ms. `active` = bulk data is being sent now. Only then can a rise in the round trip be
+   * our own queue, so only then is the rate changed (T-22b: on a hotspot the round trip swings by itself; reacting while idle cut the
+   * rate 200 times before any copy began). Idle measurements still keep the base up to date.
+   */
+  onRtt(rttMs: number, active = true): void {
     if (!Number.isFinite(rttMs) || rttMs < 0) return;
     this.lastRtt = rttMs;
     this.rtts.push(rttMs);
     if (this.rtts.length > this.window) this.rtts.shift();
+    if (!active) return;
     const queueDelay = rttMs - this.base();
     if (queueDelay > this.target) {
       this.rate = Math.max(this.min, this.rate * 0.7);
@@ -66,6 +73,14 @@ export class BulkPacer {
     } else if (queueDelay < this.target / 2) {
       this.rate = Math.min(this.max, this.slowStart ? this.rate * 2 : this.rate * 1.1);
     }
+  }
+
+  /** Bulk data starts again after a pause: begin with slow start from at least the start rate (like TCP after idle, RFC 5681 4.1). */
+  restartAfterIdle(): void {
+    this.rate = Math.max(this.rate, this.start);
+    this.slowStart = true;
+    this.tokens = 0;
+    this.lastFill = null;
   }
 
   /**
