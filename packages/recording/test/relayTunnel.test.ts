@@ -154,6 +154,18 @@ needs2("relay tunnel: TCP channels (steps 3a/3b)", () => {
     expect(singer.stats().bulkQueuedBytes).toBeGreaterThan(0); // the copy really was still waiting
   });
 
+  it("an abandoned take copy is closed at once: its queued data is dropped, so the producer is free for the resume", async () => {
+    const { base, singer } = await setup();
+    const daw = await fakeProducerDaw(base);
+    const copy = await singerConnects(base + 2);
+    copy.s.write(Buffer.alloc(4 * 1024 * 1024, 3)); // far more than the pacer lets out at once
+    await until(() => singer.stats().bulkQueuedBytes > 0, "copy data queued");
+    copy.s.destroy(); // the Singer's DAW gives up on this connection (it will resume on a new one)
+    await until(() => daw.closed.includes(base + 2), "producer DAW sees the close promptly", 3000);
+    expect(singer.stats().bulkDroppedBytes).toBeGreaterThan(0);
+    expect(singer.stats().bulkQueuedBytes).toBe(0);
+  });
+
   it("a wrong pairing code is refused by the relay, in words", async () => {
     const relay = await startRelayServer({ port: 0, udpPort: 0, host: "127.0.0.1" });
     cleanup.push(() => relay.close());

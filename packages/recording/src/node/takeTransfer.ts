@@ -58,6 +58,8 @@ const newView = (takeId: number): TransferView => ({
 });
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** The producer acknowledges received chunks at least this often while they arrive (well inside the sender's 10 s reply timeout). */
+const ACK_AFTER_MS = 2000;
 const hhmmss = () => new Date().toISOString().slice(11, 23);
 const takeTag = (take: number) => `take ${take}: `;
 const displaySafeName = (s: string) => s.replace(/[^A-Za-z0-9._ -]/g, "?").slice(0, 128);
@@ -187,6 +189,7 @@ interface Job {
   sameChunkRejects: number;
   discarding: boolean;
   sinceAck: number;
+  lastAckNs: number; // when the last Ack went out (0 = none yet on this job)
   verifying: boolean;
 }
 
@@ -263,7 +266,7 @@ export class TakeReceiver {
     const j: Job = {
       v: newView(takeId), token: makeRandomToken(32), expectedFrames,
       paths: { dir, finalWav: path.join(dir, `${stem}.wav`), partial: path.join(dir, `${stem}.wav.xfer.partial`), journal: path.join(dir, `${stem}.wav.xfer.journal`), record: path.join(dir, `${stem}.wav.transfer.json`) },
-      offer: null, next: 0, fd: null, retryDeadlineNs: 0, sameChunkRejects: 0, discarding: false, sinceAck: 0, verifying: false,
+      offer: null, next: 0, fd: null, retryDeadlineNs: 0, sameChunkRejects: 0, discarding: false, sinceAck: 0, lastAckNs: 0, verifying: false,
     };
     j.v.state = "queued";
     j.v.startedNs = this.clock.nowNs();
@@ -573,10 +576,14 @@ export class TakeReceiver {
     c.chunksThisConn++;
     j.v.chunksDone = j.next;
     j.v.bytesDone = Math.min(j.next * offer.chunkBytes, offer.fileBytes);
-    if (j.sinceAck >= this.p.ackEveryChunks || j.next === offer.chunkCount) {
+    // Ack every N chunks, and also when the last ack is ACK_AFTER_MS old: the sender gives up after replyTimeoutMs (10 s) without a reply,
+    // so on a slow link (T-22b: about 20 KB/s through the relay from a phone hotspot, 16 chunks = 512 KiB = 25 s) count alone is too rare.
+    const now = this.clock.nowNs();
+    if (j.sinceAck >= this.p.ackEveryChunks || j.next === offer.chunkCount || now - j.lastAckNs >= msToNs(ACK_AFTER_MS)) {
       this.persist(j);
       c.x.send(xmsg(XType.Ack, { nextChunk: j.next }));
       j.sinceAck = 0;
+      j.lastAckNs = now;
     }
     if (this.testDropAfter !== 0 && c.chunksThisConn === this.testDropAfter) {
       this.testDropAfter = 0;

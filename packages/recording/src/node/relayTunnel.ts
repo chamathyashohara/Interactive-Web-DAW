@@ -54,6 +54,7 @@ export interface TunnelStats {
   bulkQueuedBytes: number; // bulk data waiting in this tunnel for its turn
   bulkRate: number; // bytes per second the pacer allows now
   bulkRateCuts: number; // times the pacer slowed bulk data because the queue to the relay grew
+  bulkDroppedBytes: number; // queued take-copy data dropped because the Singer's DAW abandoned that connection
   relayRttMs: number; // last round trip to the relay (WebSocket ping), 0 before the first
   relayBaseRttMs: number; // lowest recent round trip: the path without our own queue
 }
@@ -67,8 +68,12 @@ const RESUME_BELOW = 256 << 10;
 // talkback on a phone hotspot. Now they wait in their own queue, at most BULK_WS_HIGH of them is handed to the WebSocket at a time, and the
 // pacer sets their rate from the round trip to the relay.
 const BULK_WS_HIGH = 64 << 10;
-const BULK_QUEUE_HIGH = 256 << 10; // stop reading a local bulk connection above this...
-const BULK_QUEUE_LOW = 64 << 10; // ...and read it again below this
+// Stop reading a local bulk connection when about BULK_QUEUE_SECONDS of data waits at the current rate (32 KiB to 256 KiB), and read it
+// again below half of that. T-22b: a fixed 256 KiB took 13-16 s to drain at a hotspot's 16-20 KB/s, longer than the DAW sender's 10 s
+// reply timeout, so the sender gave up on data that was still on its way.
+const BULK_QUEUE_SECONDS = 1;
+const BULK_QUEUE_MIN = 32 << 10;
+const BULK_QUEUE_MAX = 256 << 10;
 const BULK_TICK_MS = 10;
 const RTT_PROBE_MS = 500;
 const BULK_ACTIVE_MS = 2000; // bulk data sent within this long = a copy is running (the pacer may change the rate)
@@ -99,7 +104,7 @@ export class RelayTunnel {
   private _stats: TunnelStats = {
     connectionsOpened: 0, connectionsClosed: 0, framesSent: 0, framesReceived: 0, framesRefused: 0,
     talkbackToRelay: 0, talkbackFromRelay: 0, talkbackDropped: 0,
-    bulkQueuedBytes: 0, bulkRate: 0, bulkRateCuts: 0, relayRttMs: 0, relayBaseRttMs: 0,
+    bulkQueuedBytes: 0, bulkRate: 0, bulkRateCuts: 0, bulkDroppedBytes: 0, relayRttMs: 0, relayBaseRttMs: 0,
   };
   private stopped = false;
   private readonly base: number;
@@ -225,7 +230,7 @@ export class RelayTunnel {
     sock.on("data", (d: Buffer) => {
       if (bulk) {
         for (const part of splitPayload(d)) this.queueBulk(TunnelType.Data, stream, channel, part);
-        if (this.bulkBytes > BULK_QUEUE_HIGH) (sock.pause(), this.bulkPaused.add(sock));
+        if (this.bulkBytes > this.bulkQueueHigh()) (sock.pause(), this.bulkPaused.add(sock));
         return;
       }
       for (const part of splitPayload(d)) this.sendFrame(TunnelType.Data, stream, channel, part);
@@ -238,9 +243,29 @@ export class RelayTunnel {
       if (this.streams.get(stream) !== sock) return; // closed because the other side said CLOSE: nothing to send
       this.streams.delete(stream);
       this._stats.connectionsClosed++;
-      if (bulk) this.queueBulk(TunnelType.Close, stream, channel); // after the data still waiting, never before it
+      if (bulk && this.o.role === "singer" && channel === TunnelChannel.TakeCopy) {
+        // The Singer's DAW closes a take-copy connection only after the producer's verdict (all data delivered) or when it gives up and
+        // will resume on a new connection. Either way nothing still queued for it is wanted: drop it and say CLOSE now, so the producer
+        // frees the transfer at once instead of answering "another transfer is running" until the old data has drained (T-22b).
+        this.dropQueued(stream);
+        this.sendFrame(TunnelType.Close, stream, channel);
+      } else if (bulk) this.queueBulk(TunnelType.Close, stream, channel); // after the data still waiting, never before it
       else this.sendFrame(TunnelType.Close, stream, channel);
     });
+  }
+
+  /** Removes the frames of one stream from the bulk queue (the stream number is bytes 1-4 of each frame, see tunnelFrame.ts). */
+  private dropQueued(stream: number): void {
+    const keep: Uint8Array[] = [];
+    let dropped = 0;
+    for (const f of this.bulkQueue) {
+      const s = ((f[1]! << 24) >>> 0) + (f[2]! << 16) + (f[3]! << 8) + f[4]!;
+      if (s === stream) dropped += f.length;
+      else keep.push(f);
+    }
+    this.bulkQueue = keep;
+    this.bulkBytes -= dropped;
+    this._stats.bulkDroppedBytes += dropped;
   }
 
   /** Bulk data waits in its own queue; pumpBulk() sends it when the pacer and the WebSocket allow. */
@@ -250,6 +275,10 @@ export class RelayTunnel {
     this.bulkQueue.push(frame);
     this.bulkBytes += frame.length;
     this.pumpBulk();
+  }
+
+  private bulkQueueHigh(): number {
+    return Math.min(BULK_QUEUE_MAX, Math.max(BULK_QUEUE_MIN, this.pacer.state().rate * BULK_QUEUE_SECONDS));
   }
 
   /** A copy is running: data is waiting, or some went out in the last two seconds. */
@@ -270,7 +299,7 @@ export class RelayTunnel {
       this._stats.framesSent++;
       this.lastBulkAt = now;
     }
-    if (this.bulkBytes < BULK_QUEUE_LOW && this.bulkPaused.size) {
+    if (this.bulkBytes < this.bulkQueueHigh() / 2 && this.bulkPaused.size) {
       for (const s of this.bulkPaused) s.resume();
       this.bulkPaused.clear();
     }

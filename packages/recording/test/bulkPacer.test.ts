@@ -12,7 +12,7 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
   });
 
   it("cuts the rate when our own queue pushes the round trip above base + target (the hotspot case)", () => {
-    const p = new BulkPacer({ startRate: 400_000, targetMs: 100 });
+    const p = new BulkPacer({ startRate: 400_000, targetMs: 100, currentWindow: 1 });
     p.onRtt(230); // base: the path without our queue
     const before = p.state().rate;
     p.onRtt(4746); // the round trip seen in T-22b while the copy filled the uplink
@@ -25,14 +25,14 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
   });
 
   it("keeps cutting while the queue stays, but never below the floor (the copy keeps moving)", () => {
-    const p = new BulkPacer({ startRate: 1_000_000, minRate: 16_384 });
+    const p = new BulkPacer({ startRate: 1_000_000, minRate: 16_384, currentWindow: 1 });
     p.onRtt(200);
     for (let i = 0; i < 50; i++) p.onRtt(3000);
     expect(p.state().rate).toBe(16_384);
   });
 
   it("after a cut, grows by 10 % per measurement once the queue has drained", () => {
-    const p = new BulkPacer({ startRate: 100_000 });
+    const p = new BulkPacer({ startRate: 100_000, currentWindow: 1 });
     p.onRtt(200);
     p.onRtt(1000); // cut: 140 000 after the first doubling to 200 000
     const r = p.state().rate;
@@ -41,7 +41,7 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
   });
 
   it("holds the rate in the band between target/2 and target", () => {
-    const p = new BulkPacer({ startRate: 100_000, targetMs: 100 });
+    const p = new BulkPacer({ startRate: 100_000, targetMs: 100, currentWindow: 1 });
     p.onRtt(200);
     const r = p.state().rate;
     p.onRtt(275); // 75 ms of queue: neither cut nor grow
@@ -49,7 +49,7 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
   });
 
   it("the base forgets old values, so a route change does not leave it too low forever", () => {
-    const p = new BulkPacer({ baseWindow: 3 });
+    const p = new BulkPacer({ baseWindow: 3, currentWindow: 1 });
     p.onRtt(50);
     p.onRtt(300);
     p.onRtt(300);
@@ -69,7 +69,7 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
   });
 
   it("a copy after a pause starts with slow start again, from at least the start rate", () => {
-    const p = new BulkPacer({ startRate: 100_000, minRate: 16_384 });
+    const p = new BulkPacer({ startRate: 100_000, minRate: 16_384, currentWindow: 1 });
     p.onRtt(200);
     for (let i = 0; i < 20; i++) p.onRtt(3000); // the last copy ended on a bad link: floor
     expect(p.state().rate).toBe(16_384);
@@ -78,6 +78,29 @@ describe("bulk pacer (delay-based, found in T-22b)", () => {
     expect(p.state().slowStart).toBe(true);
     p.onRtt(205);
     expect(p.state().rate).toBe(200_000);
+  });
+
+  it("a single delay spike on the mobile link is not our queue: no cut (current round trip = min of the last 4)", () => {
+    const p = new BulkPacer({ startRate: 100_000 });
+    for (const r of [111, 157, 140, 895, 150, 288, 146]) p.onRtt(r); // T-22b relay round trips during a copy: spikes between normal values
+    expect(p.state().decreases).toBe(0);
+    expect(p.state().rate).toBeGreaterThan(100_000);
+  });
+
+  it("a queue we built shows in every sample: it is cut, but at most once per 4 measurements", () => {
+    const p = new BulkPacer({ startRate: 1_000_000 });
+    p.onRtt(120);
+    for (let i = 0; i < 8; i++) p.onRtt(600); // a sustained queue of about 480 ms
+    const s = p.state();
+    expect(s.decreases).toBe(2); // 8 samples after the first: cut at the 4th, then once more 4 samples later
+    expect(s.queueDelayMs).toBe(480);
+  });
+
+  it("the default floor is 32 KiB/s, so a copy keeps moving on a busy hotspot", () => {
+    const p = new BulkPacer({ currentWindow: 1 });
+    p.onRtt(100);
+    for (let i = 0; i < 100; i++) p.onRtt(5000);
+    expect(p.state().rate).toBe(32 << 10);
   });
 
   it("ignores impossible measurements", () => {

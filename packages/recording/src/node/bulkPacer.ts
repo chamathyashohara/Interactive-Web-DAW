@@ -14,19 +14,24 @@
 export interface BulkPacerOptions {
   /** queueing delay we accept on the way to the relay, ms (default 100) */
   targetMs?: number;
-  /** bytes per second: start, floor, ceiling (defaults 256 KiB/s, 16 KiB/s, 8 MiB/s) */
+  /** bytes per second: start, floor, ceiling (defaults 256 KiB/s, 32 KiB/s, 8 MiB/s) */
   startRate?: number;
   minRate?: number;
   maxRate?: number;
   /** how many recent measurements the base round trip is the minimum of (default 120: about a minute at 2 a second) */
   baseWindow?: number;
+  /**
+   * how many recent measurements the CURRENT round trip is the minimum of (default 4: about 2 s). A single delay spike on a mobile link
+   * is not our queue; a queue we built shows in every sample. LEDBAT filters its current delay the same way (RFC 6817, 3.4.2).
+   */
+  currentWindow?: number;
 }
 
 export interface PacerState {
   rate: number; // bytes per second allowed for bulk data now
   rttMs: number; // last round trip to the relay
   baseRttMs: number; // lowest recent round trip (the path without our queue)
-  queueDelayMs: number; // rttMs - baseRttMs
+  queueDelayMs: number; // filtered current round trip (min of the last few) - baseRttMs
   slowStart: boolean;
   decreases: number; // how many times the rate was cut
 }
@@ -36,20 +41,23 @@ export class BulkPacer {
   private readonly min: number;
   private readonly max: number;
   private readonly window: number;
+  private readonly curWindow: number;
   private readonly start: number;
   private rate: number;
   private rtts: number[] = [];
   private lastRtt = 0;
   private slowStart = true;
   private decreases = 0;
+  private sinceCut = Number.MAX_SAFE_INTEGER; // measurements since the last cut
   private tokens = 0;
   private lastFill: number | null = null;
 
   constructor(o: BulkPacerOptions = {}) {
     this.target = o.targetMs ?? 100;
-    this.min = o.minRate ?? 16 << 10;
+    this.min = o.minRate ?? 32 << 10;
     this.max = o.maxRate ?? 8 << 20;
     this.window = o.baseWindow ?? 120;
+    this.curWindow = Math.max(1, o.currentWindow ?? 4);
     this.start = Math.min(this.max, Math.max(this.min, o.startRate ?? 256 << 10));
     this.rate = this.start;
   }
@@ -64,12 +72,16 @@ export class BulkPacer {
     this.lastRtt = rttMs;
     this.rtts.push(rttMs);
     if (this.rtts.length > this.window) this.rtts.shift();
+    this.sinceCut++;
     if (!active) return;
-    const queueDelay = rttMs - this.base();
+    const queueDelay = this.current() - this.base();
     if (queueDelay > this.target) {
+      // At most one cut per current-window of samples: the samples just after a cut still show the queue we had before it.
+      if (this.sinceCut < this.curWindow && !this.slowStart) return;
       this.rate = Math.max(this.min, this.rate * 0.7);
       this.slowStart = false;
       this.decreases++;
+      this.sinceCut = 0;
     } else if (queueDelay < this.target / 2) {
       this.rate = Math.min(this.max, this.slowStart ? this.rate * 2 : this.rate * 1.1);
     }
@@ -99,10 +111,14 @@ export class BulkPacer {
 
   state(): PacerState {
     const base = this.base();
-    return { rate: this.rate, rttMs: this.lastRtt, baseRttMs: base, queueDelayMs: this.rtts.length ? this.lastRtt - base : 0, slowStart: this.slowStart, decreases: this.decreases };
+    return { rate: this.rate, rttMs: this.lastRtt, baseRttMs: base, queueDelayMs: this.rtts.length ? this.current() - base : 0, slowStart: this.slowStart, decreases: this.decreases };
   }
 
   private base(): number {
     return this.rtts.length ? Math.min(...this.rtts) : 0;
+  }
+
+  private current(): number {
+    return this.rtts.length ? Math.min(...this.rtts.slice(-this.curWindow)) : 0;
   }
 }
