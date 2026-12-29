@@ -19,6 +19,7 @@ import { lookup } from "node:dns/promises";
 import net from "node:net";
 import { WebSocket, type RawData } from "ws";
 import { TunnelChannel, TunnelType, decodeTunnelFrame, encodeTunnelFrame, splitPayload } from "../tunnelFrame";
+import { BulkPacer } from "./bulkPacer";
 import { type Logger, nullLogger } from "./log";
 import { relayRoomKey } from "./relayServer";
 import { addTicket } from "./relayUdp";
@@ -49,12 +50,28 @@ export interface TunnelStats {
   talkbackToRelay: number;
   talkbackFromRelay: number;
   talkbackDropped: number; // not from the relay, or nowhere to deliver it yet
+  // bulk pacing (take copy, backing track): see bulkPacer.ts
+  bulkQueuedBytes: number; // bulk data waiting in this tunnel for its turn
+  bulkRate: number; // bytes per second the pacer allows now
+  bulkRateCuts: number; // times the pacer slowed bulk data because the queue to the relay grew
+  relayRttMs: number; // last round trip to the relay (WebSocket ping), 0 before the first
+  relayBaseRttMs: number; // lowest recent round trip: the path without our own queue
 }
 
 export type TunnelEvent = { kind: "peer"; present: boolean } | { kind: "closed"; text: string };
 
-const PAUSE_ABOVE = 1 << 20; // stop reading a local connection while more than 1 MiB waits to go to the relay
+// Control channel: stop reading the local connection while more than 1 MiB waits to go to the relay (it never gets near this).
+const PAUSE_ABOVE = 1 << 20;
 const RESUME_BELOW = 256 << 10;
+// Bulk channels (take copy, backing). Found in T-22b: letting them fill the WebSocket put seconds of queue in front of control messages and
+// talkback on a phone hotspot. Now they wait in their own queue, at most BULK_WS_HIGH of them is handed to the WebSocket at a time, and the
+// pacer sets their rate from the round trip to the relay.
+const BULK_WS_HIGH = 64 << 10;
+const BULK_QUEUE_HIGH = 256 << 10; // stop reading a local bulk connection above this...
+const BULK_QUEUE_LOW = 64 << 10; // ...and read it again below this
+const BULK_TICK_MS = 10;
+const RTT_PROBE_MS = 500;
+const isBulk = (c: TunnelChannel): boolean => c === TunnelChannel.TakeCopy || c === TunnelChannel.Backing;
 
 export class RelayTunnel {
   private ws: WebSocket | null = null;
@@ -69,9 +86,17 @@ export class RelayTunnel {
   private keepAlive: NodeJS.Timeout | null = null;
   private paused = new Set<net.Socket>();
   private resumeTimer: NodeJS.Timeout | null = null;
+  private pacer = new BulkPacer();
+  private bulkQueue: Uint8Array[] = []; // encoded bulk frames, in order
+  private bulkBytes = 0;
+  private bulkPaused = new Set<net.Socket>();
+  private bulkTimer: NodeJS.Timeout | null = null;
+  private probeTimer: NodeJS.Timeout | null = null;
+  private pingSentAt = 0;
   private _stats: TunnelStats = {
     connectionsOpened: 0, connectionsClosed: 0, framesSent: 0, framesReceived: 0, framesRefused: 0,
     talkbackToRelay: 0, talkbackFromRelay: 0, talkbackDropped: 0,
+    bulkQueuedBytes: 0, bulkRate: 0, bulkRateCuts: 0, relayRttMs: 0, relayBaseRttMs: 0,
   };
   private stopped = false;
   private readonly base: number;
@@ -90,7 +115,8 @@ export class RelayTunnel {
   }
 
   stats(): TunnelStats {
-    return { ...this._stats };
+    const p = this.pacer.state();
+    return { ...this._stats, bulkQueuedBytes: this.bulkBytes, bulkRate: Math.round(p.rate), bulkRateCuts: p.decreases, relayRttMs: p.rttMs, relayBaseRttMs: p.baseRttMs };
   }
 
   /** Connects to the relay and joins the room. Resolves "" when ready, or an error in words. */
@@ -125,6 +151,22 @@ export class RelayTunnel {
     ws.on("message", (d: RawData, isBinary: boolean) => (isBinary ? this.onFrame(toBytes(d)) : this.onText(d)));
     ws.on("close", () => this.shutdown(this.lastError || "the connection to the relay closed"));
     ws.on("error", (e) => (this.lastError = `relay connection: ${e.message}`));
+    // Round trip to the relay twice a second (the relay answers pings by itself): this is what the bulk pacer steers by.
+    ws.on("pong", () => {
+      if (this.pingSentAt) this.pacer.onRtt(performance.now() - this.pingSentAt);
+      this.pingSentAt = 0;
+    });
+    this.probeTimer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (this.pingSentAt) {
+        // The last ping is still out. Its round trip is at least this long already, so tell the pacer (it slows bulk data down).
+        const waited = performance.now() - this.pingSentAt;
+        if (waited > 1000) this.pacer.onRtt(waited);
+        return;
+      }
+      this.pingSentAt = performance.now();
+      ws.ping();
+    }, RTT_PROBE_MS);
 
     // 2. Talkback sockets, and (Singer) the local TCP ports the DAW connects to.
     try {
@@ -176,18 +218,58 @@ export class RelayTunnel {
   /** Both sides: a local connection's bytes become DATA frames; its end becomes CLOSE. */
   private wire(sock: net.Socket, stream: number, channel: TunnelChannel): void {
     sock.setNoDelay(true);
+    const bulk = isBulk(channel);
     sock.on("data", (d: Buffer) => {
+      if (bulk) {
+        for (const part of splitPayload(d)) this.queueBulk(TunnelType.Data, stream, channel, part);
+        if (this.bulkBytes > BULK_QUEUE_HIGH) (sock.pause(), this.bulkPaused.add(sock));
+        return;
+      }
       for (const part of splitPayload(d)) this.sendFrame(TunnelType.Data, stream, channel, part);
       if (this.ws && this.ws.bufferedAmount > PAUSE_ABOVE) this.pause(sock);
     });
     sock.on("error", () => {}); // "close" follows
     sock.on("close", () => {
       this.paused.delete(sock);
+      this.bulkPaused.delete(sock);
       if (this.streams.get(stream) !== sock) return; // closed because the other side said CLOSE: nothing to send
       this.streams.delete(stream);
       this._stats.connectionsClosed++;
-      this.sendFrame(TunnelType.Close, stream, channel);
+      if (bulk) this.queueBulk(TunnelType.Close, stream, channel); // after the data still waiting, never before it
+      else this.sendFrame(TunnelType.Close, stream, channel);
     });
+  }
+
+  /** Bulk data waits in its own queue; pumpBulk() sends it when the pacer and the WebSocket allow. */
+  private queueBulk(type: TunnelType, stream: number, channel: TunnelChannel, payload: Uint8Array = new Uint8Array(0)): void {
+    const frame = encodeTunnelFrame({ type, stream, channel, payload });
+    this.bulkQueue.push(frame);
+    this.bulkBytes += frame.length;
+    this.pumpBulk();
+  }
+
+  private pumpBulk(): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    while (this.bulkQueue.length) {
+      const frame = this.bulkQueue[0]!;
+      if (ws.bufferedAmount > BULK_WS_HIGH || !this.pacer.take(frame.length, now)) break;
+      this.bulkQueue.shift();
+      this.bulkBytes -= frame.length;
+      ws.send(frame);
+      this._stats.framesSent++;
+    }
+    if (this.bulkBytes < BULK_QUEUE_LOW && this.bulkPaused.size) {
+      for (const s of this.bulkPaused) s.resume();
+      this.bulkPaused.clear();
+    }
+    if (this.bulkQueue.length && !this.bulkTimer) {
+      this.bulkTimer = setTimeout(() => {
+        this.bulkTimer = null;
+        this.pumpBulk();
+      }, BULK_TICK_MS);
+    }
   }
 
   private onFrame(bytes: Uint8Array): void {
@@ -304,6 +386,11 @@ export class RelayTunnel {
     this.servers = [];
     if (this.keepAlive) clearInterval(this.keepAlive);
     if (this.resumeTimer) clearInterval(this.resumeTimer);
+    if (this.probeTimer) clearInterval(this.probeTimer);
+    if (this.bulkTimer) clearTimeout(this.bulkTimer);
+    this.bulkQueue = [];
+    this.bulkBytes = 0;
+    this.bulkPaused.clear();
     this.local?.close();
     this.outward?.close();
     this.local = this.outward = null;

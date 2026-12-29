@@ -353,6 +353,13 @@ export function RecordingPanel() {
                 ? role === "producer" ? (relay!.peer ? "the singer is in the room" : "waiting for the singer to join") : "connected"
                 : relay!.detail}
               {relay!.talkbackOut + relay!.talkbackIn > 0 && ` · talkback ${relay!.talkbackOut} sent, ${relay!.talkbackIn} received`}
+              {relay!.state === "ready" && relay!.rttMs > 0 && (
+                <span data-testid="rec-relay-link">
+                  {` · round trip to the server ${relay!.rttMs} ms (best ${relay!.baseRttMs} ms)`}
+                  {relay!.bulkQueued > 0 && ` · sending a copy at ${Math.round(relay!.bulkRate / 1024)} KB/s, ${Math.round(relay!.bulkQueued / 1024)} KB waiting`}
+                  {relay!.bulkRateCuts > 0 && ` · slowed ${relay!.bulkRateCuts}× to keep talkback clear`}
+                </span>
+              )}
             </div>
           )}
           {vocal && backing && backing.phase !== "off" && (

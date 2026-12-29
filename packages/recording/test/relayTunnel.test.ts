@@ -118,6 +118,33 @@ describe("relay tunnel: TCP channels (steps 3a/3b)", () => {
     await until(() => producer.stats().connectionsClosed >= 1, "counted");
   });
 
+  it("measures the round trip to the relay for the bulk pacer, and a paced take copy drains its queue", async () => {
+    const { base, singer } = await setup();
+    await fakeProducerDaw(base);
+    await until(() => singer.stats().relayRttMs > 0, "first relay round trip", 3000);
+    const c = await singerConnects(base + 2);
+    const data = Buffer.alloc(1024 * 1024, 7);
+    c.s.write(data);
+    await until(() => c.bytes().length === data.length, "1 MB echoed through the paced channel", 20000);
+    const s = singer.stats();
+    expect(s.bulkQueuedBytes).toBe(0);
+    expect(s.relayBaseRttMs).toBeGreaterThanOrEqual(0);
+    expect(s.bulkRateCuts).toBe(0); // loopback: no queue, so no cuts
+  });
+
+  it("control data is not held up behind a take copy (bulk waits in its own queue)", async () => {
+    const { base, singer } = await setup();
+    await fakeProducerDaw(base);
+    const copy = await singerConnects(base + 2);
+    const control = await singerConnects(base);
+    copy.s.write(Buffer.alloc(4 * 1024 * 1024, 1)); // 4 MB queued for the copy channel
+    const t0 = Date.now();
+    control.s.write("PING");
+    await until(() => control.bytes().toString() === "PING", "control echo while the copy is queued", 5000);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(singer.stats().bulkQueuedBytes).toBeGreaterThan(0); // the copy really was still waiting
+  });
+
   it("a wrong pairing code is refused by the relay, in words", async () => {
     const relay = await startRelayServer({ port: 0, udpPort: 0, host: "127.0.0.1" });
     cleanup.push(() => relay.close());

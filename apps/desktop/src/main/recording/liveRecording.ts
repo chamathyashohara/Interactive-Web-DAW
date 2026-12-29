@@ -8,7 +8,7 @@ type ReceiverReport = media.ReceiverReport;
 import {
   BackingServer, CaptureRecorderPort, JsonlFileLogger, MediaEndpoint, RelayTunnel, SessionController, VocalProducerPort, downloadBacking, relayUrl, sha256OfFile,
   type ControllerSnapshot, type EndpointStats, type IncomingAudio, type PortTakeSpec, type RecorderPort, type TransferView,
-  teeLogger, type Logger, MemoryLogger,
+  teeLogger, type Logger, MemoryLogger, type TunnelStats,
 } from "@daw/recording/node";
 
 /** A network address the Producer can offer the session on. */
@@ -60,8 +60,15 @@ export interface RelayView {
   detail: string;
   talkbackOut: number;
   talkbackIn: number;
+  /** round trip to the relay now / lowest recent, ms (0 = not measured yet); the bulk pacer steers by their difference */
+  rttMs: number;
+  baseRttMs: number;
+  /** take copy and backing track: rate the pacer allows now (bytes/s), data still waiting in the tunnel, times the rate was cut */
+  bulkRate: number;
+  bulkQueued: number;
+  bulkRateCuts: number;
 }
-const NO_RELAY: RelayView = { server: "", state: "off", peer: false, detail: "", talkbackOut: 0, talkbackIn: 0 };
+const NO_RELAY: RelayView = { server: "", state: "off", peer: false, detail: "", talkbackOut: 0, talkbackIn: 0, rttMs: 0, baseRttMs: 0, bulkRate: 0, bulkQueued: 0, bulkRateCuts: 0 };
 
 export interface LiveState {
   role: Role | null;
@@ -813,7 +820,7 @@ export class LiveRecordingService {
       backing,
       syncPlay: this.syncPlayOn,
       startTick: this.opts.host?.tick() ?? 0,
-      relay: this.tunnel ? { ...this.relay, talkbackOut: this.tunnel.stats().talkbackToRelay, talkbackIn: this.tunnel.stats().talkbackFromRelay } : this.relay,
+      relay: this.tunnel ? relayStats(this.relay, this.tunnel.stats()) : this.relay,
     };
   }
 
@@ -839,4 +846,12 @@ function explainRelayError(err: string): string {
   if (/cannot reach/i.test(err)) return `The server cannot be reached. Check the address, that the relay is running, and that its TCP port is open. (${err})`;
   if (/room-full|already in this session/i.test(err)) return "Another Singer is already in this session.";
   return err;
+}
+
+/** The relay view with the tunnel's live counters. */
+function relayStats(r: RelayView, t: TunnelStats): RelayView {
+  return {
+    ...r, talkbackOut: t.talkbackToRelay, talkbackIn: t.talkbackFromRelay,
+    rttMs: Math.round(t.relayRttMs), baseRttMs: Math.round(t.relayBaseRttMs), bulkRate: t.bulkRate, bulkQueued: t.bulkQueuedBytes, bulkRateCuts: t.bulkRateCuts,
+  };
 }
